@@ -30,7 +30,9 @@ describe('multi-threaded Rust I/O default & opt-in JS worker clustering', () => 
     }
   });
 
-  it('serves requests across multiple isolated JS worker threads via rpp.cluster() and SO_REUSEPORT', async () => {
+  it.skipIf(process.platform === 'win32')(
+    'serves requests across multiple isolated JS worker threads via rpp.cluster() and SO_REUSEPORT',
+    async () => {
     const cluster = await rpp.cluster(workerEntry, {
       port: 0,
       workers: 4,
@@ -101,7 +103,9 @@ describe('multi-threaded Rust I/O default & opt-in JS worker clustering', () => 
     }
   });
 
-  it('supports app.listen({ port: 0, workers, workerEntry }) with main thread + sibling workers', async () => {
+  it.skipIf(process.platform === 'win32')(
+    'supports app.listen({ port: 0, workers, workerEntry }) with main thread + sibling workers',
+    async () => {
     const app = rpp().get('/whoami', () => ({
       threadId,
       workerIndex: 0,
@@ -134,4 +138,13 @@ describe('multi-threaded Rust I/O default & opt-in JS worker clustering', () => 
       await app.close();
     }
   });
+
+  it.runIf(process.platform === 'win32')(
+    'rejects multi-worker JS clustering with a clear message on Windows',
+    async () => {
+      await expect(rpp.cluster(workerEntry, { port: 0, workers: 2 })).rejects.toThrow(
+        /SO_REUSEPORT/i,
+      );
+    },
+  );
 });

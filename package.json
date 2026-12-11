@@ -1,6 +1,6 @@
 {
   "name": "@dovocode/rpp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Type-safe HTTP server powered by Rust native bindings with Standard Schema, JIT schema validation, native JWT/middlewares, WASM middleware, and a NestJS adapter",
   "license": "MIT",
   "repository": {
