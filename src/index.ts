@@ -1,4 +1,9 @@
-export { createServer, rpp, Rpp } from './server/app.js';
+export { createServer, rpp, Rpp, type RppFactory } from './server/app.js';
+export {
+  getClusterWorkerInfo,
+  isClusterWorker,
+  serveCluster,
+} from './server/cluster.js';
 export {
   createClient,
   type BodyFormat,
@@ -40,6 +45,9 @@ export {
 export {
   HttpError,
   httpError,
+  type ClusterHandle,
+  type ClusterOptions,
+  type ClusterWorkerInfo,
   type CompressionOptions,
   type Context,
   type CorsMiddlewareOptions,

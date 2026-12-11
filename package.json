@@ -72,6 +72,7 @@
     "bench:http": "node --import tsx bench/http.bench.ts",
     "bench:http-full": "node --import tsx bench/http-full.bench.ts",
     "bench:routing": "node --import tsx bench/routing.bench.ts",
+    "bench:cluster": "node --import tsx bench/cluster.bench.ts",
     "bench:bun-deno": "node --import tsx bench/bun-deno.bench.ts",
     "bench:nestjs": "node --import tsx bench/nestjs.bench.ts"
   },

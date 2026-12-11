@@ -1,3 +1,4 @@
+import type { Worker } from 'node:worker_threads';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { isRppSchema } from '../schema/builders.js';
 import { compileSchema, FAIL } from '../schema/compiler.js';
@@ -8,6 +9,16 @@ import {
   parseToml,
   serializeMultipartFormData,
 } from './body.js';
+import {
+  attachClusterWorkerLifecycle,
+  closeClusterWorkers,
+  getClusterWorkerInfo,
+  resolvePerWorkerIoThreads,
+  resolveWorkerCount,
+  serveCluster,
+  spawnClusterWorker,
+  type SpawnedWorker,
+} from './cluster.js';
 import { createEmptyObject, RppContext } from './context.js';
 import {
   CT_JSON,
@@ -355,6 +366,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
   private errorHandler: ErrorHandler | null = null;
   private notFoundHandler: NotFoundHandler | null = null;
   private nativeServer: NativeServerInstance | null = null;
+  private clusterWorkers: Worker[] = [];
   private denoWakeTimer: ReturnType<typeof setInterval> | null = null;
   private listening = false;
   private prefix = '';
@@ -997,14 +1009,51 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     if (this.listening) {
       throw new Error('Server is already listening');
     }
-    const host =
-      typeof portOrOptions === 'object' && portOrOptions !== null
-        ? (portOrOptions.host ?? '127.0.0.1')
+    const listenOpts: ListenOptions | undefined =
+      typeof portOrOptions === 'object' && portOrOptions !== null ? portOrOptions : undefined;
+    const workerInfo = getClusterWorkerInfo();
+
+    const host = workerInfo
+      ? workerInfo.host
+      : listenOpts
+        ? (listenOpts.host ?? '127.0.0.1')
         : (maybeHost ?? '127.0.0.1');
-    const port =
-      typeof portOrOptions === 'number'
+    const port = workerInfo
+      ? workerInfo.port
+      : typeof portOrOptions === 'number'
         ? portOrOptions
-        : (portOrOptions?.port ?? 3000);
+        : (listenOpts?.port ?? 3000);
+
+    const targetWorkers = workerInfo
+      ? workerInfo.totalWorkers
+      : resolveWorkerCount(listenOpts?.workers);
+
+    if (!workerInfo && targetWorkers > 1 && process.platform === 'win32') {
+      throw new Error(
+        'Multi-threaded JS workers require OS SO_REUSEPORT support (Linux/macOS). On Windows, use workers: 1 (Rust I/O remains multi-threaded across all CPU cores).',
+      );
+    }
+
+    let workerEntry: string | URL | undefined;
+    if (!workerInfo && targetWorkers > 1) {
+      workerEntry = listenOpts?.workerEntry ?? process.argv[1];
+      if (!workerEntry) {
+        throw new Error(
+          'Cannot determine worker entry file automatically. Pass listen({ workers, workerEntry: import.meta.url }) or use rpp.cluster(entry, options).',
+        );
+      }
+    }
+
+    const reusePort = workerInfo
+      ? true
+      : targetWorkers > 1
+        ? true
+        : (listenOpts?.reusePort ?? this.options.reusePort ?? false);
+    const effectiveIoThreads = workerInfo
+      ? workerInfo.ioThreads
+      : targetWorkers > 1
+        ? resolvePerWorkerIoThreads(targetWorkers, this.options.workerThreads)
+        : (this.options.workerThreads ?? null);
 
     // Compile & attach any pending WASM middlewares once before binding
     if (this.pendingWasmMiddlewares.length > 0) {
@@ -1890,12 +1939,13 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     const listenInfo = native.start(
       host,
       port,
-      this.options.workerThreads ?? null,
+      effectiveIoThreads,
       reqMetaBuf,
       resMetaBuf,
       reqBytesBuf,
       resBytesBuf,
       batchCallback,
+      reusePort,
     );
 
     this.nativeServer = native;
@@ -1908,14 +1958,61 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       this.denoWakeTimer = setInterval(() => {}, 5);
     }
 
+    if (workerInfo) {
+      attachClusterWorkerLifecycle(listenInfo.host, listenInfo.port, () => this.close());
+    } else if (targetWorkers > 1 && workerEntry !== undefined) {
+      const timeoutMs = listenOpts?.startupTimeoutMs ?? 30_000;
+      const ioThreads = effectiveIoThreads ?? resolvePerWorkerIoThreads(targetWorkers);
+      const siblingPromises: Array<Promise<SpawnedWorker>> = [];
+      for (let idx = 1; idx < targetWorkers; idx++) {
+        siblingPromises.push(
+          spawnClusterWorker(
+            workerEntry,
+            {
+              __rppClusterWorker: true,
+              workerIndex: idx,
+              totalWorkers: targetWorkers,
+              host: listenInfo.host,
+              port: listenInfo.port,
+              ioThreads,
+            },
+            timeoutMs,
+          ),
+        );
+      }
+      const settled = await Promise.allSettled(siblingPromises);
+      const startedWorkers: Worker[] = [];
+      let firstErr: unknown = null;
+      for (const res of settled) {
+        if (res.status === 'fulfilled') {
+          startedWorkers.push(res.value.worker);
+        } else if (firstErr === null) {
+          firstErr = res.reason;
+        }
+      }
+      if (firstErr !== null) {
+        this.clusterWorkers = startedWorkers;
+        await this.close();
+        throw firstErr;
+      }
+      this.clusterWorkers = startedWorkers;
+    }
+
     return {
       host: listenInfo.host,
       port: listenInfo.port,
       url: `http://${listenInfo.host}:${listenInfo.port}`,
+      workers: targetWorkers,
+      reusePort,
     };
   }
 
   async close(): Promise<void> {
+    if (this.clusterWorkers.length > 0) {
+      const workers = this.clusterWorkers;
+      this.clusterWorkers = [];
+      await closeClusterWorkers(workers);
+    }
     if (this.denoWakeTimer !== null) {
       clearInterval(this.denoWakeTimer);
       this.denoWakeTimer = null;
@@ -1928,8 +2025,15 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
   }
 }
 
+export interface RppFactory {
+  (options?: ServerOptions): Rpp;
+  readonly cluster: typeof serveCluster;
+}
+
 export function createServer(options?: ServerOptions): Rpp {
   return new Rpp(options);
 }
 
-export const rpp = createServer;
+export const rpp: RppFactory = Object.assign(createServer, {
+  cluster: serveCluster,
+});

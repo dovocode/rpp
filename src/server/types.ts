@@ -320,8 +320,10 @@ export interface ServerOptions {
   maxBodyBytes?: number;
   /** Keep-alive idle timeout in milliseconds. Defaults to 60000. */
   keepAliveTimeoutMs?: number;
-  /** Number of Rust Tokio I/O worker threads. Defaults to min(cpuCount, 4). */
+  /** Number of Rust Tokio I/O worker threads. Defaults to `min(cpuCount, 8)`. */
   workerThreads?: number;
+  /** Enable SO_REUSEPORT on Unix so multiple threads/processes can share a port. Defaults to false. */
+  reusePort?: boolean;
   /** Enable native Rust JSON body pre-validation for rpp schemas. Defaults to true. */
   nativeValidation?: boolean;
 }
@@ -329,12 +331,59 @@ export interface ServerOptions {
 export interface ListenOptions {
   port?: number;
   host?: string;
+  /** Enable SO_REUSEPORT on Unix (automatically enabled when `workers > 1` or `'auto'`). */
+  reusePort?: boolean;
+  /**
+   * Number of JS worker threads sharing the same port via OS `SO_REUSEPORT` load balancing.
+   * Defaults to `1` (single JS thread with multi-threaded Rust I/O). Pass `'auto'` for CPU count or an integer `>= 1`.
+   */
+  workers?: number | 'auto';
+  /** Entry module URL or path for spawned JS workers. Defaults to `process.argv[1]`. */
+  workerEntry?: string | URL;
+  /** Startup timeout per JS worker thread in milliseconds. Defaults to 30000. */
+  startupTimeoutMs?: number;
 }
 
 export interface ListenAddress {
   host: string;
   port: number;
   url: string;
+  /** Number of JS worker threads serving this address (1 in default mode). */
+  workers: number;
+  /** Whether `SO_REUSEPORT` was enabled on the listening socket. */
+  reusePort: boolean;
+}
+
+export interface ClusterOptions {
+  readonly port?: number;
+  readonly host?: string;
+  /** Number of JS worker threads (`'auto'` uses `min(cpuCount, 8)`). Defaults to `'auto'`. */
+  readonly workers?: number | 'auto';
+  /** Rust Tokio I/O threads per JS worker. Defaults to `max(1, floor(cpus / workers))`. */
+  readonly workerThreads?: number;
+  /** Startup timeout per JS worker in milliseconds. Defaults to 30000. */
+  readonly startupTimeoutMs?: number;
+  /** Arbitrary structured-cloneable data exposed to workers via `getClusterWorkerInfo()?.data`. */
+  readonly data?: unknown;
+}
+
+export interface ClusterWorkerInfo {
+  readonly workerIndex: number;
+  readonly totalWorkers: number;
+  readonly threadId: number;
+  readonly host: string;
+  readonly port: number;
+  readonly ioThreads: number;
+  readonly data?: unknown;
+}
+
+export interface ClusterHandle {
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly workers: number;
+  readonly threadIds: readonly number[];
+  close(): Promise<void>;
 }
 
 export interface RouteDefRecord {

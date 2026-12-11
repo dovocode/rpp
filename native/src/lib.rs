@@ -664,6 +664,7 @@ impl NativeServer {
         req_bytes: JsBuffer,
         res_bytes: JsBuffer,
         batch_callback: JsFunction,
+        reuse_port: Option<bool>,
     ) -> Result<ListenInfo> {
         let router = self
             .router
@@ -768,12 +769,13 @@ impl NativeServer {
         *bridge.tsfn.lock() = Some(TsfnHandle(raw_tsfn));
 
         // Bind TCP listener synchronously so port errors surface immediately and port 0 returns actual port
+        let use_reuse_port = reuse_port.unwrap_or(false);
         let (std_listener, local_addr) =
-            bind_listener(&host, port as u16).map_err(Error::from_reason)?;
+            bind_listener(&host, port as u16, use_reuse_port).map_err(Error::from_reason)?;
 
         let workers = worker_threads
             .map(|w| w as usize)
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2));
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4));
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers.max(1))

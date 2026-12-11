@@ -83,6 +83,28 @@ await client.get('/docs/*slug?');                                           // o
 await client.get('/assets/*', { params: { '*': 'img/logo.png' } });
 ```
 
+### Multi-Threading & JS Worker Clustering (`SO_REUSEPORT`)
+
+By default, every `rpp()` server runs **multi-threaded Rust I/O** (`min(cpuCount, 8)` Tokio worker threads handling socket I/O, HTTP/1.1 parsing, routing, native validation, JWT, rate limiting, and gzip) while keeping JS handlers on a single thread so closures and in-memory state stay safe.
+
+When your JS handlers themselves become CPU-bound (heavy JSON serialization, SSR, crypto, complex validation), opt into **multi-threaded JS workers** sharing the exact same port via OS kernel `SO_REUSEPORT` load balancing (works on Node, Bun, and Deno on Linux/macOS):
+
+```ts
+// Option 1: Single-file opt-in via listen({ workers })
+const app = rpp().get('/ping', () => 'pong');
+const server = await app.listen({ port: 3000, workers: 'auto' }); // or workers: 4
+console.log(`Serving on ${server.url} across ${server.workers} JS workers`);
+
+// Option 2: Dedicated coordinator via rpp.cluster()
+import { rpp } from '@dovocode/rpp';
+
+const cluster = await rpp.cluster(new URL('./server.ts', import.meta.url), {
+  port: 3000,
+  workers: 4, // automatically partitions Rust I/O threads per worker (floor(cpus / workers))
+});
+await cluster.close(); // gracefully stops all workers
+```
+
 ### TOML, JSON, FormData, Binary & Headers
 
 Incoming bodies are automatically parsed based on `Content-Type` (`application/json`, `application/toml`, `application/x-www-form-urlencoded`, `multipart/form-data`, and binary MIME types) and validated against the route's schema:
@@ -237,6 +259,22 @@ Multi-param, wildcard catch-all, inline regex-constrained, and optional-param ro
 | **`@dovocode/rpp` (Deno 2.9.9)** | **482,045 req/s** (p50 129µs) | **509,087 req/s** (p50 122µs) | **474,687 req/s** (p50 130µs) | **509,186 req/s** (p50 121µs) |
 | `Hono v4` (Deno 2.9.9) | 123,726 req/s (3.9x slower) | 126,103 req/s (4.0x slower) | 123,178 req/s (3.9x slower) | 133,168 req/s (3.8x slower) |
 
+### Multi-Threaded Rust I/O & JS Cluster Scaling (`pnpm run bench:cluster`)
+
+Measured at 128 keep-alive connections (0 errors) comparing Rust Tokio I/O thread counts on a single JS thread and opt-in `SO_REUSEPORT` JS worker clusters across Node v24, Bun 1.4.5, and Deno 2.9.9:
+
+| Configuration (128 conns, 0 errors) | `GET /ping` | `GET /orgs/.../issues/:id` | `POST /users` (valid JSON) | `GET /gzip` (~8KB JSON + gzip) |
+|---|---:|---:|---:|---:|
+| Node 1 JS + 4 Rust I/O | **569,320 req/s** | 539,551 req/s | 409,411 req/s | 44,182 req/s |
+| **Node 1 JS + 8 Rust I/O (default)** | 566,644 req/s | **567,290 req/s** (+5%) | 452,800 req/s (+11%) | 47,115 req/s (+7%) |
+| Node cluster (`workers: 2`) | 524,227 req/s | 529,733 req/s | 470,373 req/s (+15%) | 81,431 req/s (**1.84x**) |
+| Node cluster (`workers: 4`) | 472,518 req/s | 493,716 req/s | **481,288 req/s** (+18%) | 105,873 req/s (**2.40x**) |
+| Node cluster (`workers: 8`) | 457,922 req/s | 435,975 req/s | 432,982 req/s | 117,636 req/s (**2.66x**) |
+| Bun 1.4.5 cluster (`workers: 4`) | 495,175 req/s | 494,363 req/s | 451,716 req/s | 108,419 req/s (**2.45x**) |
+| Deno 2.9.9 cluster (`workers: 4`) | 496,604 req/s | 490,132 req/s | 476,387 req/s | **119,914 req/s** (**2.71x**) |
+
+> On lightweight endpoints (`GET /ping`), a single JS thread already saturates the loopback load generator (~570k req/s) and 8 Rust I/O threads outperform 16 (which add bridge-queue contention). On CPU-bound JS + compression routes (`GET /gzip`), `rpp.cluster()` scales throughput up to **2.7x** across cores.
+
 ### NestJS v12 HTTP Adapter Throughput (`pnpm run bench:nestjs`)
 
 Identical NestJS v12 controller and `schemaPipe` across all four adapters:
@@ -296,6 +334,7 @@ cargo build --manifest-path bench/loadgen/Cargo.toml --release
 pnpm run bench:http      # Run standalone Node HTTP server benchmarks
 pnpm run bench:http-full # Run middleware stack, JWT, cookies, gzip, TOML & concurrency benchmarks
 pnpm run bench:routing   # Run dynamic & wildcard routing benchmarks (Node, Bun, Deno)
+pnpm run bench:cluster   # Run Rust I/O thread & JS worker cluster scaling benchmarks
 pnpm run bench:bun-deno  # Run head-to-head Bun & Deno router benchmarks
 pnpm run bench:nestjs    # Run NestJS v12 HTTP adapter benchmarks
 ```

@@ -151,7 +151,11 @@ impl Default for ServerConfig {
     }
 }
 
-pub fn bind_listener(host: &str, port: u16) -> Result<(std::net::TcpListener, SocketAddr), String> {
+pub fn bind_listener(
+    host: &str,
+    port: u16,
+    reuse_port: bool,
+) -> Result<(std::net::TcpListener, SocketAddr), String> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("Invalid bind address {host}:{port}: {e}"))?;
@@ -167,6 +171,14 @@ pub fn bind_listener(host: &str, port: u16) -> Result<(std::net::TcpListener, So
     socket
         .set_reuse_address(true)
         .map_err(|e| format!("Failed to set SO_REUSEADDR: {e}"))?;
+    #[cfg(unix)]
+    if reuse_port {
+        socket
+            .set_reuse_port(true)
+            .map_err(|e| format!("Failed to set SO_REUSEPORT: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
     socket
         .set_nonblocking(true)
         .map_err(|e| format!("Failed to set nonblocking: {e}"))?;

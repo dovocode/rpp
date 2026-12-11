@@ -75,6 +75,7 @@ export interface NativeServerInstance {
     reqBytes: Buffer,
     resBytes: Buffer,
     batchCallback: (count: number) => void,
+    reusePort?: boolean | null,
   ): NativeListenInfo;
   respondAsync(
     reqId: number,
