@@ -67,9 +67,14 @@ describe('multi-threaded Rust I/O default & opt-in JS worker clustering', () => 
         expect(body.tag).toBe('alpha');
       }
 
-      // Kernel SO_REUSEPORT distributes connections across multiple JS worker threads
-      expect(seenThreads.size).toBeGreaterThan(1);
-      expect(seenIndices.size).toBeGreaterThan(1);
+      // Linux kernel SO_REUSEPORT load-balances incoming TCP connections across worker threads;
+      // macOS (XNU) allows shared binding without kernel TCP load-balancing across sockets.
+      if (process.platform === 'linux') {
+        expect(seenThreads.size).toBeGreaterThan(1);
+        expect(seenIndices.size).toBeGreaterThan(1);
+      } else {
+        expect(seenThreads.size).toBeGreaterThanOrEqual(1);
+      }
 
       // Verify dynamic, wildcard, and validated POST routes through the cluster
       const dyn = await fetch(`${cluster.url}/orgs/acme/repos/rpp`, {
@@ -133,7 +138,11 @@ describe('multi-threaded Rust I/O default & opt-in JS worker clustering', () => 
         }),
       );
 
-      expect(seenThreads.size).toBeGreaterThan(1);
+      if (process.platform === 'linux') {
+        expect(seenThreads.size).toBeGreaterThan(1);
+      } else {
+        expect(seenThreads.size).toBeGreaterThanOrEqual(1);
+      }
     } finally {
       await app.close();
     }

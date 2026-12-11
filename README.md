@@ -87,7 +87,7 @@ await client.get('/assets/*', { params: { '*': 'img/logo.png' } });
 
 By default, every `rpp()` server runs **multi-threaded Rust I/O** (`min(cpuCount, 8)` Tokio worker threads handling socket I/O, HTTP/1.1 parsing, routing, native validation, JWT, rate limiting, and gzip) while keeping JS handlers on a single thread so closures and in-memory state stay safe.
 
-When your JS handlers themselves become CPU-bound (heavy JSON serialization, SSR, crypto, complex validation), opt into **multi-threaded JS workers** sharing the exact same port via OS kernel `SO_REUSEPORT` load balancing (works on Node, Bun, and Deno on Linux/macOS):
+When your JS handlers themselves become CPU-bound (heavy JSON serialization, SSR, crypto, complex validation), opt into **multi-threaded JS workers** sharing the exact same port via OS kernel `SO_REUSEPORT` load balancing (kernel TCP load-balancing on Linux across Node, Bun, and Deno; on macOS XNU, `SO_REUSEPORT` permits shared binding without distributing TCP connections across sockets, and on Windows multi-threaded Rust I/O runs with 1 JS thread):
 
 ```ts
 // Option 1: Single-file opt-in via listen({ workers })
@@ -314,12 +314,14 @@ Identical NestJS v12 controller and `schemaPipe` across all four adapters:
 | Verify | **823,102 ops/sec** | 62,254 ops/sec (**13.2x**) | 39,211 ops/sec (**21.0x**) |
 | Sign | **1,538,404 ops/sec** | 75,776 ops/sec (**20.3x**) | 31,217 ops/sec (**49.3x**) |
 
-| Standalone Schema Validation & Stringify | `@dovocode/rpp/schema` | Valibot v1 | Zod v3 / native |
-|---|---:|---:|---:|
-| Valid object (`~standard.validate`) | **26,398,968 ops/sec** (20.5x Zod) | 2,928,440 ops/sec | 1,287,804 ops/sec |
-| Valid object (`.is()` guard) | **30,377,069 ops/sec** (23.6x Zod) | — | — |
-| Invalid object (`~standard.validate`) | **11,872,683 ops/sec** (36.8x Zod) | 1,044,027 ops/sec | 322,337 ops/sec |
-| JSON stringify (`.stringify()` vs `JSON.stringify`) | **6,589,491 ops/sec** (1.6x native) | — | 4,102,543 ops/sec (`JSON.stringify`) |
+| Standalone Schema Validation & Stringify | `@dovocode/rpp/schema` | ArkType v3 | Valibot v1 | Zod v4 | Zod v4-mini | Zod v3 |
+|---|---:|---:|---:|---:|---:|---:|
+| Valid object (`~standard.validate`, passthrough) | **25,296,946 ops/sec** | **31,065,619 ops/sec** | 2,626,595 ops/sec | 1,436,537 ops/sec | 971,107 ops/sec | 1,166,919 ops/sec |
+| Valid object (`~standard.validate`, strip) | **24,361,919 ops/sec** | — | 2,626,595 ops/sec | 1,436,537 ops/sec | 971,107 ops/sec | 1,166,919 ops/sec |
+| Valid object (guard `.is()` / `.allows()`) | **31,721,787 ops/sec** | **37,110,917 ops/sec** | — | — | — | — |
+| Invalid object (guard fail-fast) | **305,672,891 ops/sec** | 254,377,778 ops/sec | — | — | — | — |
+| Invalid object (`~standard.validate`, full issues) | **11,719,728 ops/sec** | 564,525 ops/sec (**20.8x**) | 1,030,430 ops/sec (**11.4x**) | 312,844 ops/sec (**37.5x**) | 248,044 ops/sec (**47.2x**) | 305,707 ops/sec (**38.3x**) |
+| JSON stringify (`.stringify()` vs `JSON.stringify`) | **7,529,420 ops/sec** (**1.8x** native) | — | — | — | — | 4,097,798 ops/sec (native) |
 
 ## Commands
 

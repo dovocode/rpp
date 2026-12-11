@@ -9,7 +9,7 @@ import {
 
 export const FAIL = Symbol('rpp.schema.fail');
 
-export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const EMAIL_RE = /^[\w.%'+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 export const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -96,7 +96,12 @@ class CodeBuilder {
   }
 }
 
+const IDENT_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
 function safePropAccess(objExpr: string, key: string): string {
+  if (IDENT_KEY_RE.test(key) && key !== '__proto__') {
+    return `${objExpr}.${key}`;
+  }
   return `${objExpr}[${JSON.stringify(key)}]`;
 }
 
@@ -318,6 +323,7 @@ function emitFastExpr(
     }
     case 'number': {
       let target = inExpr;
+      const hasIntCheck = def.checks.some((c) => c.kind === 'int');
       if (def.coerce) {
         lines.push(`let ${outVar};`);
         lines.push(`if (typeof ${inExpr} === "number") ${outVar} = ${inExpr};`);
@@ -325,10 +331,16 @@ function emitFastExpr(
           `else if (typeof ${inExpr} === "string" && ${inExpr}.length > 0) ${outVar} = Number(${inExpr});`,
         );
         lines.push(`else ${failStmt}`);
-        lines.push(`if (${outVar} !== ${outVar}) ${failStmt}`);
+        if (!hasIntCheck) {
+          lines.push(`if (${outVar} !== ${outVar}) ${failStmt}`);
+        }
         target = outVar;
       } else {
-        lines.push(`if (typeof ${inExpr} !== "number" || ${inExpr} !== ${inExpr}) ${failStmt}`);
+        if (hasIntCheck) {
+          lines.push(`if (typeof ${inExpr} !== "number") ${failStmt}`);
+        } else {
+          lines.push(`if (typeof ${inExpr} !== "number" || ${inExpr} !== ${inExpr}) ${failStmt}`);
+        }
         if (!pureMode) {
           lines.push(`const ${outVar} = ${inExpr};`);
           target = outVar;
@@ -349,7 +361,7 @@ function emitFastExpr(
             lines.push(`if (${target} >= ${chk.value as number}) ${failStmt}`);
             break;
           case 'int':
-            lines.push(`if (!Number.isInteger(${target})) ${failStmt}`);
+            lines.push(`if ((${target} | 0) !== ${target} && ${target} % 1 !== 0) ${failStmt}`);
             break;
           case 'finite':
             lines.push(`if (!Number.isFinite(${target})) ${failStmt}`);
@@ -1493,14 +1505,32 @@ export function compileSchema<Output>(schema: SchemaLike<Output>): CompiledSchem
 
   let isFn: (v: unknown) => v is Output;
   let fastParse: (v: unknown) => Output | typeof FAIL;
+  let parse: (v: unknown) => Output;
+  let validate: (v: unknown) => StandardSchemaV1.Result<Output>;
 
   if (pure) {
-    const cb = new CodeBuilder();
-    const lines: string[] = [];
-    emitFastExpr(cb, def, 'v', 'out', 'return false;', lines, true);
-    lines.push('return true;');
-    isFn = cb.build<(v: unknown) => v is Output>(['v'], lines.join('\n'));
+    const cbIs = new CodeBuilder();
+    const isLines: string[] = [];
+    emitFastExpr(cbIs, def, 'v', 'out', 'return false;', isLines, true);
+    isLines.push('return true;');
+    isFn = cbIs.build<(v: unknown) => v is Output>(['v'], isLines.join('\n'));
     fastParse = (v: unknown) => (isFn(v) ? (v as Output) : FAIL);
+
+    // Direct zero-wrapper JIT parse & Standard Schema validate (eliminates inner call frames)
+    const cbParse = new CodeBuilder();
+    const errCtorRef = cbParse.addExt('Err', SchemaError);
+    const colRefP = cbParse.addExt('col', collect);
+    const parseLines: string[] = [];
+    emitFastExpr(cbParse, def, 'v', 'out', `throw new ${errCtorRef}(${colRefP}(v));`, parseLines, true);
+    parseLines.push('return v;');
+    parse = cbParse.build<(v: unknown) => Output>(['v'], parseLines.join('\n'));
+
+    const cbVal = new CodeBuilder();
+    const colRefV = cbVal.addExt('col', collect);
+    const valLines: string[] = [];
+    emitFastExpr(cbVal, def, 'v', 'out', `return { issues: ${colRefV}(v) };`, valLines, true);
+    valLines.push('return { value: v };');
+    validate = cbVal.build<(v: unknown) => StandardSchemaV1.Result<Output>>(['v'], valLines.join('\n'));
   } else {
     const cb = new CodeBuilder();
     const failRef = cb.addExt('FAIL', FAIL);
@@ -1509,29 +1539,22 @@ export function compileSchema<Output>(schema: SchemaLike<Output>): CompiledSchem
     lines.push('return out;');
     fastParse = cb.build<(v: unknown) => Output | typeof FAIL>(['v'], lines.join('\n'));
     isFn = ((v: unknown) => fastParse(v) !== FAIL) as (v: unknown) => v is Output;
+
+    const cbParse = new CodeBuilder();
+    const errCtorRef = cbParse.addExt('Err', SchemaError);
+    const colRefP = cbParse.addExt('col', collect);
+    const parseLines: string[] = [];
+    emitFastExpr(cbParse, def, 'v', 'out', `throw new ${errCtorRef}(${colRefP}(v));`, parseLines, false);
+    parseLines.push('return out;');
+    parse = cbParse.build<(v: unknown) => Output>(['v'], parseLines.join('\n'));
+
+    const cbVal = new CodeBuilder();
+    const colRefV = cbVal.addExt('col', collect);
+    const valLines: string[] = [];
+    emitFastExpr(cbVal, def, 'v', 'out', `return { issues: ${colRefV}(v) };`, valLines, false);
+    valLines.push('return { value: out };');
+    validate = cbVal.build<(v: unknown) => StandardSchemaV1.Result<Output>>(['v'], valLines.join('\n'));
   }
-
-  const parse = pure
-    ? (v: unknown): Output => {
-        if (isFn(v)) return v;
-        throw new SchemaError(collect(v));
-      }
-    : (v: unknown): Output => {
-        const res = fastParse(v);
-        if (res !== FAIL) return res;
-        throw new SchemaError(collect(v));
-      };
-
-  const validate = pure
-    ? (v: unknown): StandardSchemaV1.Result<Output> => {
-        if (isFn(v)) return { value: v };
-        return { issues: collect(v) };
-      }
-    : (v: unknown): StandardSchemaV1.Result<Output> => {
-        const res = fastParse(v);
-        if (res !== FAIL) return { value: res };
-        return { issues: collect(v) };
-      };
 
   const stringify = compileStringify(def);
 

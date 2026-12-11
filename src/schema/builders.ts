@@ -51,6 +51,10 @@ export class BaseSchema<Output, Input = Output> implements SchemaLike<Output, In
     if (c === undefined) {
       c = compileSchema<Output>(this);
       this._cache = c;
+      this.is = c.is;
+      this.parse = c.parse;
+      this.stringify = c.stringify;
+      (this['~standard'] as { validate: typeof c.validate }).validate = c.validate;
     }
     return c;
   }

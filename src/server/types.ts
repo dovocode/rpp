@@ -334,8 +334,8 @@ export interface ListenOptions {
   /** Enable SO_REUSEPORT on Unix (automatically enabled when `workers > 1` or `'auto'`). */
   reusePort?: boolean;
   /**
-   * Number of JS worker threads sharing the same port via OS `SO_REUSEPORT` load balancing.
-   * Defaults to `1` (single JS thread with multi-threaded Rust I/O). Pass `'auto'` for CPU count or an integer `>= 1`.
+   * Number of JS worker threads sharing the same port via OS `SO_REUSEPORT` (kernel TCP load balancing on Linux).
+   * Defaults to `1` (single JS thread with multi-threaded Rust I/O). Pass `'auto'` for `min(cpus, 8)` or an integer `>= 1`.
    */
   workers?: number | 'auto';
   /** Entry module URL or path for spawned JS workers. Defaults to `process.argv[1]`. */
