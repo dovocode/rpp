@@ -154,38 +154,43 @@ await app.listen(3000);
 
 ## Benchmarks
 
-Measured on Linux x86_64 (16 cores), Node `v24.24.0`, using a multi-threaded Rust HTTP/1.1 keep-alive load generator (`bench/loadgen`, 64 connections, 800ms warmup + 3000ms measurement, 0 errors, verified response parity).
+Measured on Linux x86_64 (16 cores), Node `v24.24.0`, Bun `1.4.5`, Deno `2.9.9`, using a multi-threaded Rust HTTP/1.1 keep-alive load generator (`bench/loadgen`, 64 connections, 0 errors, verified response parity before every run).
 
-### Multi-Runtime Head-to-Head: Bun & Deno (`pnpm run bench:bun-deno`)
+> **Methodology note:** Every benchmark runs a single server process per framework with real TypeScript/JS route handlers and schema validation over loopback TCP. `@dovocode/rpp` achieves 3x–10x higher single-process throughput even against C++ `uWebSockets.js` and `Bun.serve` because its Tokio worker pool handles socket I/O, HTTP/1.1 parsing, radix-tree routing, native JSON pre-validation, JWT verification, and gzip compression across background OS threads and batches up to 512 requests per shared-memory N-API call into JS. On 1-vCPU containers without spare cores, single-threaded native bindings like `uWebSockets.js` close part of the gap.
 
-64 keep-alive connections, 0 errors, response parity verified on every route:
+### Node.js HTTP Routers Head-to-Head (`pnpm run bench:http`)
 
-#### Bun 1.4.5
+Compared against the fastest native (`uWebSockets.js`, `HyperExpress v7`) and pure-JS (`0http v5`, `Fastify v5`, `Hono v4`, `Express v5`) Node.js routers:
 
-| Scenario | `@dovocode/rpp` (Bun) | `Bun.serve({ routes })` | Hono v4 (`rpp/schema`) | Hono v4 (Zod) |
+| Framework / Router (Node v24) | `GET /ping` | `GET /users/:id?include=posts` | `POST /users` (valid JSON) | `POST /users` (invalid → 400) |
 |---|---:|---:|---:|---:|
-| `GET /ping` | **531,968 req/s** (p50 117µs) | 156,492 req/s (**3.4x**) | 135,930 req/s (**3.9x**) | 142,949 req/s (**3.7x**) |
-| `GET /users/:id?include=posts` | **497,955 req/s** (p50 125µs) | 135,887 req/s (**3.7x**) | 125,861 req/s (**4.0x**) | 123,431 req/s (**4.0x**) |
-| `POST /users` (valid JSON) | **446,767 req/s** (p50 138µs) | 112,186 req/s (**4.0x**) | 100,106 req/s (**4.5x**) | 78,998 req/s (**5.7x**) |
-| `POST /users` (invalid → 400) | **466,896 req/s** (p50 135µs) | 91,318 req/s (**5.1x**) | 86,334 req/s (**5.4x**) | 67,056 req/s (**7.0x**) |
+| **`@dovocode/rpp` (Rust + native val)** | **528,941 req/s** (p50 118µs) | **466,764 req/s** (p50 132µs) | **437,396 req/s** (p50 140µs) | **492,007 req/s** (p50 128µs) |
+| `uWebSockets.js` raw (C++ + `rpp/schema`) | 165,795 req/s (3.2x slower) | 157,870 req/s (3.0x slower) | 113,491 req/s (3.9x slower) | 93,682 req/s (5.3x slower) |
+| `HyperExpress v7` (`uWS` + `rpp/schema`) | 107,517 req/s (4.9x slower) | 91,112 req/s (5.1x slower) | 75,586 req/s (5.8x slower) | 61,515 req/s (8.0x slower) |
+| `0http v5` (`node:http` + `rpp/schema`) | 96,474 req/s (5.5x slower) | 88,512 req/s (5.3x slower) | 73,689 req/s (5.9x slower) | 59,804 req/s (8.2x slower) |
+| `Fastify v5` (Ajv + fast-json-stringify) | 96,063 req/s (5.5x slower) | 91,663 req/s (5.1x slower) | 64,731 req/s (6.8x slower) | 50,352 req/s (9.8x slower) |
+| `Hono v4` (`@hono/node-server` + `rpp/schema`) | 90,012 req/s (5.9x slower) | 80,303 req/s (5.8x slower) | 20,066 req/s (21.8x slower) | 16,951 req/s (29.0x slower) |
+| `Hono v4` (`@hono/node-server` + Zod) | 87,235 req/s (6.1x slower) | 80,925 req/s (5.8x slower) | 19,201 req/s (22.8x slower) | 14,523 req/s (33.9x slower) |
+| `Express v5` (Zod) | 56,349 req/s (9.4x slower) | 45,554 req/s (10.2x slower) | 26,487 req/s (16.5x slower) | 18,628 req/s (26.4x slower) |
 
-#### Deno 2.9.9
+### Bun 1.4.5 Head-to-Head (`pnpm run bench:bun-deno`)
 
-| Scenario | `@dovocode/rpp` (Deno) | Raw `Deno.serve` | Hono v4 (`rpp/schema`) | Hono v4 (Zod) |
+| Framework / Router (Bun 1.4.5) | `GET /ping` | `GET /users/:id?include=posts` | `POST /users` (valid JSON) | `POST /users` (invalid) |
 |---|---:|---:|---:|---:|
-| `GET /ping` | **506,992 req/s** (p50 118µs) | 132,763 req/s (**3.8x**) | 159,077 req/s (**3.2x**) | 153,229 req/s (**3.3x**) |
-| `GET /users/:id?include=posts` | **466,438 req/s** (p50 134µs) | 135,569 req/s (**3.4x**) | 136,810 req/s (**3.4x**) | 133,012 req/s (**3.5x**) |
-| `POST /users` (valid JSON) | **398,796 req/s** (p50 158µs) | 114,372 req/s (**3.5x**) | 94,808 req/s (**4.2x**) | 92,445 req/s (**4.3x**) |
-| `POST /users` (invalid → 400) | **488,678 req/s** (p50 129µs) | 84,026 req/s (**5.8x**) | 73,386 req/s (**6.7x**) | 43,654 req/s (**11.2x**) |
+| **`@dovocode/rpp` (Bun)** | **531,968 req/s** (p50 117µs) | **497,955 req/s** (p50 125µs) | **446,767 req/s** (p50 138µs) | **491,394 req/s** (p50 128µs) |
+| `Bun.serve({ routes })` (`rpp/schema`) | 156,492 req/s (3.4x slower) | 135,887 req/s (3.7x slower) | 112,186 req/s (4.0x slower) | 91,318 req/s (5.4x slower) |
+| `Elysia v1.4` (TypeBox AOT) | 153,413 req/s (3.5x slower) | 130,858 req/s (3.8x slower) | 53,621 req/s (8.3x slower) | 15,023 req/s (422, 32.7x slower) |
+| `Hono v4` (`rpp/schema`) | 135,930 req/s (3.9x slower) | 125,861 req/s (4.0x slower) | 100,106 req/s (4.5x slower) | 86,334 req/s (5.7x slower) |
+| `Hono v4` (Zod) | 142,949 req/s (3.7x slower) | 123,431 req/s (4.0x slower) | 78,998 req/s (5.7x slower) | 67,056 req/s (7.3x slower) |
 
-### Standalone HTTP Server Throughput (`pnpm run bench:http`)
+### Deno 2.9.9 Head-to-Head (`pnpm run bench:bun-deno`)
 
-| Scenario | `rpp` (Rust + native val) | Fastify v5 (Ajv + FJS) | Hono v4 (`rpp/schema`) | Hono v4 (Zod) | Express v5 (Zod) |
-|---|---:|---:|---:|---:|---:|
-| `GET /ping` | **505,881 req/s** (p50 121µs) | 96,063 req/s (5.3x) | 90,012 req/s (5.6x) | 87,235 req/s (5.8x) | 56,349 req/s (9.0x) |
-| `GET /users/:id?include=posts` | **485,125 req/s** (p50 127µs) | 91,663 req/s (5.3x) | 80,303 req/s (6.0x) | 80,925 req/s (6.0x) | 45,554 req/s (10.7x) |
-| `POST /users` (valid JSON) | **437,396 req/s** (p50 140µs) | 64,731 req/s (6.8x) | 20,066 req/s (21.8x) | 19,201 req/s (22.8x) | 26,487 req/s (16.5x) |
-| `POST /users` (invalid -> 400) | **492,007 req/s** (p50 128µs) | 50,352 req/s (9.8x) | 16,951 req/s (29.0x) | 14,523 req/s (33.9x) | 18,628 req/s (26.4x) |
+| Framework / Router (Deno 2.9.9) | `GET /ping` | `GET /users/:id?include=posts` | `POST /users` (valid JSON) | `POST /users` (invalid → 400) |
+|---|---:|---:|---:|---:|
+| **`@dovocode/rpp` (Deno)** | **506,992 req/s** (p50 118µs) | **466,438 req/s** (p50 134µs) | **398,796 req/s** (p50 158µs) | **488,678 req/s** (p50 129µs) |
+| `Hono v4` (`rpp/schema`) | 159,077 req/s (3.2x slower) | 136,810 req/s (3.4x slower) | 94,808 req/s (4.2x slower) | 73,386 req/s (6.7x slower) |
+| Raw `Deno.serve` (manual + `rpp/schema`) | 132,763 req/s (3.8x slower) | 135,569 req/s (3.4x slower) | 114,372 req/s (3.5x slower) | 84,026 req/s (5.8x slower) |
+| `Hono v4` (Zod) | 153,229 req/s (3.3x slower) | 133,012 req/s (3.5x slower) | 92,445 req/s (4.3x slower) | 43,654 req/s (11.2x slower) |
 
 ### NestJS v12 HTTP Adapter Throughput (`pnpm run bench:nestjs`)
 
@@ -196,9 +201,9 @@ Identical NestJS v12 controller and `schemaPipe` across all four adapters:
 | `GET /ping` | **330,992 req/s** (p50 193µs) | 72,989 req/s (4.5x) | 54,679 req/s (6.1x) | 51,673 req/s (6.4x) |
 | `GET /users/:id?include=posts` | **250,259 req/s** (p50 254µs) | 71,034 req/s (3.5x) | 42,532 req/s (5.9x) | 36,656 req/s (6.8x) |
 | `POST /users` (valid JSON) | **212,002 req/s** (p50 301µs) | 48,372 req/s (4.4x) | 27,168 req/s (7.8x) | 22,939 req/s (9.2x) |
-| `POST /users` (invalid -> 400) | **122,448 req/s** (p50 516µs) | 19,453 req/s (6.3x) | 20,497 req/s (6.0x) | 17,283 req/s (7.1x) |
+| `POST /users` (invalid → 400) | **122,448 req/s** (p50 516µs) | 19,453 req/s (6.3x) | 20,497 req/s (6.0x) | 17,283 req/s (7.1x) |
 
-### Production Stack, JWT & Middleware Benchmarks (`pnpm run bench:http-full`, `pnpm run bench:jwt`)
+### Production Stack, JWT, Cookies, Gzip & TOML (`pnpm run bench:http-full`)
 
 | Scenario (64 keep-alive conns, 0 errors) | `rpp` (Rust core MW + JWT) | Fastify v5 | Hono v4 | Express v5 |
 |---|---:|---:|---:|---:|
@@ -210,14 +215,23 @@ Identical NestJS v12 controller and `schemaPipe` across all four adapters:
 | Gzip compression (~8KB JSON, `Accept-Encoding: gzip`) | **57,548 req/s** (p50 1.08ms) | 15,142 req/s (**3.8x**) | 14,090 req/s (**4.1x**) | 12,158 req/s (**4.7x**) |
 | TOML parse + validate + TOML response | **283,623 req/s** (p50 213µs) | 48,088 req/s (**5.9x**) | 35,711 req/s (**7.9x**) | 22,534 req/s (**12.6x**) |
 
-| Standalone JWT Microbenchmark (`pnpm run bench:jwt`, HS256) | `rpp/jwt` (Rust) | `jsonwebtoken` | `jose` (WebCrypto) |
+#### Concurrency Scaling (`rpp` JWT-protected `GET /me`)
+
+| Concurrency | Throughput | p50 | p95 | p99 | Errors |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 32,986 req/s | 28µs | 38µs | 54µs | 0 |
+| 16 | 316,667 req/s | 48µs | 75µs | 99µs | 0 |
+| 64 | 411,844 req/s | 149µs | 232µs | 306µs | 0 |
+| 256 | 483,154 req/s | 518µs | 747µs | 919µs | 0 |
+
+### Microbenchmarks: JWT (`pnpm run bench:jwt`) & Schema (`pnpm run bench:schema`)
+
+| Standalone JWT (HS256 + `exp`/`iss`/`aud`) | `@dovocode/rpp/jwt` (Rust) | `jsonwebtoken` | `jose` (WebCrypto) |
 |---|---:|---:|---:|
-| Verify (`exp` + `iss` + `aud`) | **823,102 ops/sec** | 62,254 ops/sec (**13.2x**) | 39,211 ops/sec (**21.0x**) |
+| Verify | **823,102 ops/sec** | 62,254 ops/sec (**13.2x**) | 39,211 ops/sec (**21.0x**) |
 | Sign | **1,538,404 ops/sec** | 75,776 ops/sec (**20.3x**) | 31,217 ops/sec (**49.3x**) |
 
-### Schema Validation (`pnpm run bench:schema`)
-
-| Benchmark | `rpp/schema` | Valibot v1 | Zod v3 |
+| Standalone Schema Validation & Stringify | `@dovocode/rpp/schema` | Valibot v1 | Zod v3 / native |
 |---|---:|---:|---:|
 | Valid object (`~standard.validate`) | **26,398,968 ops/sec** (20.5x Zod) | 2,928,440 ops/sec | 1,287,804 ops/sec |
 | Valid object (`.is()` guard) | **30,377,069 ops/sec** (23.6x Zod) | — | — |
