@@ -1,0 +1,36 @@
+[package]
+name = "rpp-native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "2.16", default-features = false, features = ["napi8", "async"] }
+napi-derive = "2.16"
+tokio = { version = "1.43", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+httparse = "1.9"
+matchit = "0.8"
+parking_lot = "0.12"
+bytes = "1.9"
+itoa = "1.0"
+httpdate = "1.0"
+socket2 = { version = "0.5", features = ["all"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+memchr = "2.7"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+flate2 = "1.0"
+
+[build-dependencies]
+napi-build = "2.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

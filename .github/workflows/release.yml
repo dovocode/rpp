@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-native:
+    name: Build native (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: rpp_native.linux-x64-gnu.node
+          - os: macos-latest
+            artifact: rpp_native.darwin-arm64.node
+          - os: windows-latest
+            artifact: rpp_native.win32-x64-msvc.node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path native/Cargo.toml --release && node scripts/copy-native.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: native/${{ matrix.artifact }}
+
+  publish:
+    name: Publish GitHub Release & npm
+    needs: build-native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          path: native
+          merge-multiple: true
+      - run: ls -la native/*.node
+      - run: pnpm run build:ts
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - run: node scripts/smoke-runtime.mjs
+      - name: Pack npm tarball
+        run: pnpm pack --pack-destination release-artifacts
+      - name: Upload release assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v$(node -p "require('./package.json').version")"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/*.tgz native/*.node --clobber
+          else
+            gh release create "$TAG" release-artifacts/*.tgz native/*.node \
+              --title "$TAG" \
+              --generate-notes
+          fi
+      - name: Publish to npm (when NPM_TOKEN is configured)
+        if: env.NODE_AUTH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: pnpm publish --no-git-checks --access public

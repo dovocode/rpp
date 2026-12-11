@@ -1,0 +1,296 @@
+import {
+  objectHasBinaryOrFile,
+  serializeFormUrlEncoded,
+  serializeMultipartFormData,
+  stringifyToml,
+} from './body.js';
+import {
+  parseCookies,
+  serializeCookie,
+  verifyCookieValue,
+  type CookieOptions,
+} from './cookies.js';
+import {
+  CT_FORM_URLENC,
+  CT_HTML,
+  CT_JSON,
+  CT_NONE,
+  CT_OCTET,
+  CT_TEXT,
+  CT_TOML,
+} from './native.js';
+import {
+  RESPONSE_BRAND,
+  type Context,
+  type HttpMethod,
+  type ResponseInitLike,
+  type TypedResponse,
+} from './types.js';
+
+const EMPTY_OBJ: Record<string, any> = Object.freeze(Object.create(null));
+
+function toUint8Array(data: Uint8Array | ArrayBuffer): Uint8Array {
+  return data instanceof Uint8Array ? data : new Uint8Array(data);
+}
+
+/**
+ * Lightweight per-request context that also acts as its own TypedResponse
+ * when c.json() / c.toml() / c.form() / c.bytes() / c.text() is returned —
+ * eliminating Response object allocations while remaining isolated across async handlers.
+ */
+export class RppContext<
+    TParams = any,
+    TQuery = any,
+    THeaders = any,
+    TBody = any,
+    TResponse = any,
+  >
+  implements Context<TParams, TQuery, THeaders, TBody, TResponse>, TypedResponse<TResponse>
+{
+  readonly [RESPONSE_BRAND] = true as const;
+  readonly params: TParams;
+  readonly query: TQuery;
+  readonly headers: THeaders;
+  readonly body: TBody;
+  readonly method: HttpMethod;
+  readonly path: string;
+  readonly jwt: Record<string, unknown> | undefined;
+
+  private _cookiesCache: Record<string, string | undefined> | undefined;
+
+  _status = 200;
+  _ct = CT_TEXT;
+  _body: string | Uint8Array | null = null;
+  _jsonData: unknown = undefined;
+  _extraHeaders = '';
+  _hasCustomContentType = false;
+  _responded = false;
+
+  constructor(
+    method: HttpMethod,
+    path: string,
+    params: TParams,
+    query: TQuery,
+    headers: THeaders,
+    body: TBody,
+    defaultStatus = 200,
+    jwtClaims?: Record<string, unknown>,
+  ) {
+    this.method = method;
+    this.path = path;
+    this.params = params;
+    this.query = query;
+    this.headers = headers;
+    this.body = body;
+    this._status = defaultStatus;
+    this.jwt = jwtClaims;
+  }
+
+  get cookies(): Record<string, string | undefined> {
+    if (this._cookiesCache === undefined) {
+      const hdrs = this.headers as Record<string, string | undefined>;
+      this._cookiesCache = parseCookies(hdrs['cookie']);
+    }
+    return this._cookiesCache;
+  }
+
+  cookie(name: string, secret?: string): string | undefined {
+    const val = this.cookies[name];
+    if (val === undefined) return undefined;
+    if (secret !== undefined) {
+      return verifyCookieValue(val, secret) ?? undefined;
+    }
+    return val;
+  }
+
+  setCookie(name: string, value: string, options?: CookieOptions): this {
+    this._appendSingleHeader('set-cookie', serializeCookie(name, value, options));
+    return this;
+  }
+
+  clearCookie(
+    name: string,
+    options?: Omit<CookieOptions, 'maxAge' | 'expires' | 'secret'>,
+  ): this {
+    this._appendSingleHeader(
+      'set-cookie',
+      serializeCookie(name, '', {
+        ...options,
+        maxAge: 0,
+        expires: new Date(0),
+      }),
+    );
+    return this;
+  }
+
+  reqHeader(name: string): string | undefined {
+    const hdrs = this.headers as Record<string, string | undefined>;
+    return hdrs[name.toLowerCase()];
+  }
+
+  private _appendSingleHeader(name: string, value: string): void {
+    if (
+      name.indexOf('\r') !== -1 ||
+      name.indexOf('\n') !== -1 ||
+      value.indexOf('\r') !== -1 ||
+      value.indexOf('\n') !== -1
+    ) {
+      throw new Error('Invalid header name or value');
+    }
+    if (name.length === 12 && name.toLowerCase() === 'content-type') {
+      this._hasCustomContentType = true;
+    }
+    this._extraHeaders += `${name}: ${value}\r\n`;
+  }
+
+  header(name: string, value: string | readonly string[]): this {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        this._appendSingleHeader(name, value[i]!);
+      }
+    } else {
+      this._appendSingleHeader(name, value as string);
+    }
+    return this;
+  }
+
+  setHeaders(headers: Record<string, string | readonly string[]>): this {
+    for (const [name, value] of Object.entries(headers)) {
+      this.header(name, value);
+    }
+    return this;
+  }
+
+  private _applyInit(statusOrInit?: ResponseInitLike): void {
+    if (statusOrInit === undefined) return;
+    if (typeof statusOrInit === 'number') {
+      this._status = statusOrInit;
+    } else {
+      if (statusOrInit.status !== undefined) this._status = statusOrInit.status;
+      if (statusOrInit.headers) this.setHeaders(statusOrInit.headers);
+    }
+  }
+
+  status(code: number): this {
+    this._status = code;
+    return this;
+  }
+
+  json<T extends TResponse = TResponse>(
+    data: T,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<T> {
+    this._applyInit(statusOrInit);
+    this._ct = CT_JSON;
+    this._jsonData = data;
+    this._body = null;
+    this._responded = true;
+    return this as unknown as TypedResponse<T>;
+  }
+
+  toml<T extends Record<string, unknown> = Record<string, unknown>>(
+    data: T,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<T> {
+    this._applyInit(statusOrInit);
+    this._ct = this._hasCustomContentType ? CT_NONE : CT_TOML;
+    this._body = stringifyToml(data);
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<T>;
+  }
+
+  form<T extends FormData | Record<string, unknown> = Record<string, unknown>>(
+    data: T,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<T> | Promise<TypedResponse<T>> {
+    this._applyInit(statusOrInit);
+    if (
+      (typeof FormData !== 'undefined' && data instanceof FormData) ||
+      objectHasBinaryOrFile(data as Record<string, unknown>)
+    ) {
+      return serializeMultipartFormData(data).then(({ body, contentType }) => {
+        if (!this._hasCustomContentType) {
+          this.header('content-type', contentType);
+        }
+        this._ct = CT_NONE;
+        this._body = body;
+        this._jsonData = undefined;
+        this._responded = true;
+        return this as unknown as TypedResponse<T>;
+      });
+    }
+    this._ct = this._hasCustomContentType ? CT_NONE : CT_FORM_URLENC;
+    this._body = serializeFormUrlEncoded(data as Record<string, unknown>);
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<T>;
+  }
+
+  text(data: string, statusOrInit?: ResponseInitLike): TypedResponse<string> {
+    this._applyInit(statusOrInit);
+    this._ct = this._hasCustomContentType ? CT_NONE : CT_TEXT;
+    this._body = data;
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<string>;
+  }
+
+  html(data: string, statusOrInit?: ResponseInitLike): TypedResponse<string> {
+    this._applyInit(statusOrInit);
+    this._ct = this._hasCustomContentType ? CT_NONE : CT_HTML;
+    this._body = data;
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<string>;
+  }
+
+  bytes(
+    data: Uint8Array | ArrayBuffer,
+    statusOrInit?: ResponseInitLike,
+    contentType?: string,
+  ): TypedResponse<Uint8Array> {
+    this._applyInit(statusOrInit);
+    if (contentType !== undefined && !this._hasCustomContentType) {
+      this.header('content-type', contentType);
+      this._ct = CT_NONE;
+    } else {
+      this._ct = this._hasCustomContentType ? CT_NONE : CT_OCTET;
+    }
+    this._body = toUint8Array(data);
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<Uint8Array>;
+  }
+
+  binary(
+    data: Uint8Array | ArrayBuffer,
+    contentType?: string,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<Uint8Array> {
+    return this.bytes(data, statusOrInit, contentType);
+  }
+
+  empty(statusOrInit: ResponseInitLike = 204): TypedResponse<void> {
+    this._applyInit(statusOrInit);
+    this._ct = CT_NONE;
+    this._body = '';
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<void>;
+  }
+
+  redirect(location: string, status: 301 | 302 | 307 | 308 = 302): TypedResponse<void> {
+    this._status = status;
+    this._ct = CT_NONE;
+    this.header('location', location);
+    this._body = '';
+    this._jsonData = undefined;
+    this._responded = true;
+    return this as unknown as TypedResponse<void>;
+  }
+}
+
+export function createEmptyObject(): Record<string, any> {
+  return EMPTY_OBJ;
+}

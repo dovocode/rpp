@@ -1,0 +1,148 @@
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const MAX_BATCH = 512;
+export const REQ_META_STRIDE = 16;
+export const RES_META_STRIDE = 6;
+
+export const FLAG_NEEDS_PARAMS = 1 << 0;
+export const FLAG_NEEDS_QUERY = 1 << 1;
+export const FLAG_NEEDS_HEADERS = 1 << 2;
+export const FLAG_NEEDS_BODY = 1 << 3;
+export const FLAG_NEEDS_PATH = 1 << 4;
+
+export const REQ_FLAG_BODY_VALIDATED = 1 << 0;
+export const REQ_FLAG_BODY_OVERFLOW = 1 << 1;
+
+export const CT_TEXT = 0;
+export const CT_JSON = 1;
+export const CT_HTML = 2;
+export const CT_OCTET = 3;
+export const CT_NONE = 4;
+export const CT_TOML = 5;
+export const CT_FORM_URLENC = 6;
+
+export const IN_CT_NONE = 0;
+export const IN_CT_JSON = 1;
+export const IN_CT_TOML = 2;
+export const IN_CT_FORM_URLENC = 3;
+export const IN_CT_MULTIPART = 4;
+export const IN_CT_BINARY = 5;
+export const IN_CT_TEXT = 6;
+
+export const NOT_FOUND_ROUTE_ID = 0xffffffff;
+
+export interface NativeListenInfo {
+  host: string;
+  port: number;
+}
+
+export interface NativeJwtInstance {
+  signJson(payloadJson: string): string;
+  verifyJson(token: string): string;
+  verifySafe(token: string): string | null;
+}
+
+export interface NativeServerInstance {
+  addRoute(
+    method: string,
+    pattern: string,
+    routeId: number,
+    flags: number,
+    bodySchemaJson?: string | null,
+  ): void;
+  enableCors(configJson: string): void;
+  enableSecurityHeaders(headersJson: string): void;
+  enableRateLimit(
+    max: number,
+    windowMs: number,
+    keyHeader?: string | null,
+    includeHeaders?: boolean | null,
+  ): void;
+  enableCompression(threshold?: number | null, level?: number | null): void;
+  enableRequestId(headerName?: string | null): void;
+  enableJwtAuth(configJson: string): void;
+  setHasCustomNotFound(val: boolean): void;
+  setHasGlobalMiddleware(val: boolean): void;
+  start(
+    host: string,
+    port: number,
+    workerThreads: number | null | undefined,
+    reqMeta: Buffer,
+    resMeta: Buffer,
+    reqBytes: Buffer,
+    resBytes: Buffer,
+    batchCallback: (count: number) => void,
+  ): NativeListenInfo;
+  respondAsync(
+    reqId: number,
+    status: number,
+    contentType: number,
+    body: string | Buffer,
+    extraHeaders?: string | null,
+  ): void;
+  takeOverflowBody(reqId: number): Buffer | null;
+  close(): void;
+}
+
+export interface NativeBinding {
+  NativeServer: new (
+    maxBodyBytes?: number | null,
+    keepAliveTimeoutMs?: number | null,
+  ) => NativeServerInstance;
+  NativeJwt: new (
+    secret: string,
+    alg?: string | null,
+    iss?: string | null,
+    aud?: string | null,
+    clockTolerance?: number | null,
+  ) => NativeJwtInstance;
+  jwtSignHs(payloadJson: string, secret: string, alg?: string | null): string;
+  jwtVerifyHs(
+    token: string,
+    secret: string,
+    alg?: string | null,
+    iss?: string | null,
+    aud?: string | null,
+    clockTolerance?: number | null,
+  ): string;
+  signCookie(value: string, secret: string): string;
+  verifyCookie(signed: string, secret: string): string | null;
+}
+
+let cachedBinding: NativeBinding | undefined;
+
+function getNativeBinaryName(): string {
+  const { platform, arch } = process;
+  if (platform === 'linux') return `rpp_native.linux-${arch}-gnu.node`;
+  if (platform === 'darwin') return `rpp_native.darwin-${arch}.node`;
+  if (platform === 'win32') return `rpp_native.win32-${arch}-msvc.node`;
+  return `rpp_native.${platform}-${arch}.node`;
+}
+
+export function loadNativeBinding(): NativeBinding {
+  if (cachedBinding) return cachedBinding;
+
+  const require = createRequire(import.meta.url);
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  const binaryName = getNativeBinaryName();
+
+  const candidates = [
+    resolve(currentDir, `../../native/${binaryName}`),
+    resolve(currentDir, `../../../native/${binaryName}`),
+    resolve(process.cwd(), `native/${binaryName}`),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      cachedBinding = require(candidate) as NativeBinding;
+      return cachedBinding;
+    }
+  }
+
+  throw new Error(
+    `Failed to load @dovocode/rpp native addon (${binaryName}). Run "pnpm run build:native" first. Searched:\n${candidates.join('\n')}`,
+  );
+}

@@ -1,0 +1,110 @@
+{
+  "name": "@dovocode/rpp",
+  "version": "0.1.0",
+  "description": "Type-safe HTTP server powered by Rust native bindings with Standard Schema, JIT schema validation, native JWT/middlewares, WASM middleware, and a NestJS adapter",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dovocode/rpp.git"
+  },
+  "homepage": "https://github.com/dovocode/rpp#readme",
+  "bugs": {
+    "url": "https://github.com/dovocode/rpp/issues"
+  },
+  "keywords": [
+    "http",
+    "server",
+    "router",
+    "rust",
+    "napi",
+    "type-safe",
+    "standard-schema",
+    "schema",
+    "jwt",
+    "nestjs",
+    "wasm"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "native/*.node",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "native/build.rs",
+    "native/src",
+    "scripts/copy-native.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "import": "./dist/schema/index.js"
+    },
+    "./nestjs": {
+      "types": "./dist/nestjs/index.d.ts",
+      "import": "./dist/nestjs/index.js"
+    },
+    "./jwt": {
+      "types": "./dist/jwt/index.d.ts",
+      "import": "./dist/jwt/index.js"
+    }
+  },
+  "scripts": {
+    "build:native": "cargo build --manifest-path native/Cargo.toml --release && node scripts/copy-native.mjs",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "build": "pnpm run build:native && pnpm run build:ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "bench:schema": "node --import tsx bench/schema.bench.ts",
+    "bench:jwt": "node --import tsx bench/jwt.bench.ts",
+    "bench:http": "node --import tsx bench/http.bench.ts",
+    "bench:http-full": "node --import tsx bench/http-full.bench.ts",
+    "bench:nestjs": "node --import tsx bench/nestjs.bench.ts"
+  },
+  "dependencies": {
+    "@standard-schema/spec": "^1.1.0",
+    "smol-toml": "^1.9.1"
+  },
+  "peerDependencies": {
+    "@nestjs/common": ">=10 <13",
+    "@nestjs/core": ">=10 <13"
+  },
+  "peerDependenciesMeta": {
+    "@nestjs/common": { "optional": true },
+    "@nestjs/core": { "optional": true }
+  },
+  "devDependencies": {
+    "@ailura/nestjs-hono-adapter": "^2.2.1",
+    "@hono/node-server": "^2.1.1",
+    "@nestjs/common": "^12.6.3",
+    "@nestjs/core": "^12.6.3",
+    "@nestjs/platform-express": "^12.6.3",
+    "@nestjs/platform-fastify": "^12.6.3",
+    "@types/express": "^5.0.1",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^24.0.0",
+    "express": "^5.1.0",
+    "fastify": "^5.3.2",
+    "hono": "^4.13.8",
+    "jose": "^6.0.11",
+    "jsonwebtoken": "^9.0.2",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "valibot": "^1.1.0",
+    "vitest": "^3.1.3",
+    "zod": "^3.24.4"
+  }
+}

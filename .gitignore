@@ -1,0 +1,9 @@
+node_modules/
+dist/
+native/target/
+native/*.node
+bench/loadgen/target/
+release-artifacts/
+*.tgz
+*.log
+.DS_Store
