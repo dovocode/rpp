@@ -235,6 +235,25 @@ pub struct PendingRequest {
 pub trait RequestDispatcher: Send + Sync + 'static {
     fn enqueue(&self, req: PendingRequest);
     fn enqueue_many(&self, reqs: &mut Vec<PendingRequest>);
+    fn enter_io(&self) {}
+    fn exit_io(&self) {}
+}
+
+pub struct InFlightIoGuard<'a, D: RequestDispatcher>(&'a D);
+
+impl<'a, D: RequestDispatcher> InFlightIoGuard<'a, D> {
+    #[inline]
+    pub fn new(d: &'a D) -> Self {
+        d.enter_io();
+        Self(d)
+    }
+}
+
+impl<D: RequestDispatcher> Drop for InFlightIoGuard<'_, D> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.exit_io();
+    }
 }
 
 thread_local! {
@@ -536,6 +555,7 @@ pub async fn handle_http1_connection<S, D>(
         }
 
         // Parse as many complete pipelined requests as are currently in read_buf
+        let _io_guard = InFlightIoGuard::new(dispatcher.as_ref());
         let mut close_after = false;
         let mut need_more_bytes = false;
 
@@ -1472,6 +1492,10 @@ pub async fn handle_http1_connection<S, D>(
                             },
                         };
 
+                        let effective_close = conn_close || *shutdown.borrow();
+                        if effective_close {
+                            close_after = true;
+                        }
                         if let Some(stream_rx) = response.stream_rx.take() {
                             if !write_buf.is_empty() {
                                 if stream.write_all(&write_buf).await.is_err() {
@@ -1485,7 +1509,7 @@ pub async fn handle_http1_connection<S, D>(
                                 stream_rx,
                                 &date_cache,
                                 is_head,
-                                conn_close,
+                                effective_close,
                                 if has_native_mw { Some(&middlewares) } else { None },
                                 if has_native_mw { Some(&mw_meta) } else { None },
                                 alt_svc,
@@ -1501,7 +1525,7 @@ pub async fn handle_http1_connection<S, D>(
                                 &response,
                                 &date_cache,
                                 is_head,
-                                conn_close,
+                                effective_close,
                                 if has_native_mw { Some(&middlewares) } else { None },
                                 if has_native_mw { Some(&mw_meta) } else { None },
                                 alt_svc,
@@ -1527,9 +1551,11 @@ pub async fn handle_http1_connection<S, D>(
             write_buf.clear();
         }
 
-        if close_after {
+        if close_after || *shutdown.borrow() {
+            let _ = stream.shutdown().await;
             return;
         }
+        drop(_io_guard);
 
         if need_more_bytes {
             let active_deadline = req_header_deadline.or(req_body_deadline);
@@ -1549,6 +1575,7 @@ pub async fn handle_http1_connection<S, D>(
                     alt_svc,
                 );
                 let _ = stream.write_all(&write_buf).await;
+                let _ = stream.shutdown().await;
                 return;
             }
             read_buf.reserve(4096);
@@ -1569,6 +1596,7 @@ pub async fn handle_http1_connection<S, D>(
                                     alt_svc,
                                 );
                                 let _ = stream.write_all(&write_buf).await;
+                                let _ = stream.shutdown().await;
                             }
                             return;
                         }

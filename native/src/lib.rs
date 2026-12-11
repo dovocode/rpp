@@ -85,6 +85,7 @@ struct BridgeState {
     abort_notify: Notify,
     rewake: Notify,
     next_req_id: AtomicU32,
+    active_io: AtomicU32,
     closed: AtomicBool,
 }
 
@@ -182,6 +183,16 @@ impl RequestDispatcher for BridgeState {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn enter_io(&self) {
+        self.active_io.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn exit_io(&self) {
+        self.active_io.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1099,6 +1110,7 @@ impl NativeServer {
             abort_notify: Notify::new(),
             rewake: Notify::new(),
             next_req_id: AtomicU32::new(1),
+            active_io: AtomicU32::new(0),
             closed: AtomicBool::new(false),
         });
 
@@ -1140,32 +1152,81 @@ impl NativeServer {
 
         bridge.tsfn.store(raw_tsfn as *mut c_void, Ordering::Release);
 
-        // Bind TCP listener synchronously so port errors surface immediately and port 0 returns actual port
+        // Bind TCP listener (+ UDP socket(s) on the exact same port when HTTP/3 is enabled).
+        // When port == 0 and HTTP/3 is enabled, bind the first UDP socket on port 0 FIRST so the OS
+        // (especially Windows with Hyper-V UDP excluded port ranges) selects a port allowed for UDP,
+        // then pair TCP on that exact port (retrying on rare ephemeral port races).
         let use_reuse_port = reuse_port.unwrap_or(false);
-        let (std_listener, local_addr) =
-            bind_listener(&host, port as u16, use_reuse_port).map_err(Error::from_reason)?;
-
         let workers = worker_threads
             .map(|w| w as usize)
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4));
 
-        // Bind UDP socket(s) on the exact same port when HTTP/3 (QUIC) is enabled.
-        // On Linux (when not externally clustered), bind multiple SO_REUSEPORT UDP endpoints
-        // so QUIC packet I/O and TLS 1.3 encryption scale across Tokio worker threads in parallel!
-        let udp_sockets: Vec<std::net::UdpSocket> = if enable_http3 {
-            #[cfg(target_os = "linux")]
-            let h3_count = if use_reuse_port { 1 } else { workers.min(8).max(1) };
-            #[cfg(not(target_os = "linux"))]
-            let h3_count = 1usize;
+        #[cfg(target_os = "linux")]
+        let h3_count = if enable_http3 {
+            if use_reuse_port { 1 } else { workers.min(8).max(1) }
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let h3_count = if enable_http3 { 1usize } else { 0usize };
+        let udp_reuse = use_reuse_port || h3_count > 1;
 
-            let udp_reuse = use_reuse_port || h3_count > 1;
+        let (std_listener, local_addr, udp_sockets) = if enable_http3 && port == 0 {
+            let base_addr: std::net::SocketAddr = format!("{host}:0")
+                .parse()
+                .map_err(|e| Error::from_reason(format!("Invalid bind address {host}:0: {e}")))?;
+            let mut bound = None;
+            let mut last_err = String::new();
+            for _ in 0..32 {
+                let first_udp = match bind_udp_socket(base_addr, udp_reuse) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
+                let assigned_addr = match first_udp.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        last_err = format!("Failed to get UDP local_addr: {e}");
+                        continue;
+                    }
+                };
+                let tcp_res = bind_listener(&host, assigned_addr.port(), use_reuse_port);
+                let (tcp_listener, tcp_addr) = match tcp_res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
+                let mut socks = Vec::with_capacity(h3_count);
+                socks.push(first_udp);
+                let mut extra_ok = true;
+                for _ in 1..h3_count {
+                    match bind_udp_socket(tcp_addr, udp_reuse) {
+                        Ok(s) => socks.push(s),
+                        Err(e) => {
+                            last_err = e;
+                            extra_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if extra_ok {
+                    bound = Some((tcp_listener, tcp_addr, socks));
+                    break;
+                }
+            }
+            bound.ok_or_else(|| Error::from_reason(last_err))?
+        } else {
+            let (tcp_listener, tcp_addr) =
+                bind_listener(&host, port as u16, use_reuse_port).map_err(Error::from_reason)?;
             let mut socks = Vec::with_capacity(h3_count);
             for _ in 0..h3_count {
-                socks.push(bind_udp_socket(local_addr, udp_reuse).map_err(Error::from_reason)?);
+                socks.push(bind_udp_socket(tcp_addr, udp_reuse).map_err(Error::from_reason)?);
             }
-            socks
-        } else {
-            Vec::new()
+            (tcp_listener, tcp_addr, socks)
         };
 
         let alt_svc_str = if enable_http3 {
@@ -1579,7 +1640,7 @@ impl NativeServer {
         }
     }
 
-    /// Number of currently in-flight JS requests and active HTTP streams.
+    /// Number of currently in-flight JS requests, active HTTP streams, and Tokio I/O response flushes.
     #[napi]
     pub fn in_flight_count(&self) -> u32 {
         let Some(ref bridge) = self.bridge else {
@@ -1588,7 +1649,8 @@ impl NativeServer {
         let queued = bridge.queue.lock().items.len();
         let pending = bridge.async_pending.lock().len();
         let streams = bridge.active_streams.lock().len();
-        (queued + pending + streams) as u32
+        let io = bridge.active_io.load(Ordering::Acquire) as usize;
+        (queued + pending + streams + io) as u32
     }
 
     #[napi]

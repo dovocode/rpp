@@ -40,8 +40,14 @@ describe('HTTP/1.1 Slowloris timeouts & Expect: 100-continue', () => {
         sock.on('data', (chunk) => {
           data += chunk.toString('utf8');
         });
-        sock.on('end', () => resolve(data));
-        sock.on('error', reject);
+        sock.on('close', () => resolve(data));
+        sock.on('error', (err: NodeJS.ErrnoException) => {
+          if (data.includes('408') || err.code === 'ECONNRESET' || err.code === 'EPIPE') {
+            resolve(data);
+          } else {
+            reject(err);
+          }
+        });
       });
       expect(rawResponse).toContain('HTTP/1.1 408 Request Timeout');
     } finally {
@@ -70,8 +76,14 @@ describe('HTTP/1.1 Slowloris timeouts & Expect: 100-continue', () => {
         sock.on('data', (chunk) => {
           data += chunk.toString('utf8');
         });
-        sock.on('end', () => resolve(data));
-        sock.on('error', reject);
+        sock.on('close', () => resolve(data));
+        sock.on('error', (err: NodeJS.ErrnoException) => {
+          if (data.includes('408') || err.code === 'ECONNRESET' || err.code === 'EPIPE') {
+            resolve(data);
+          } else {
+            reject(err);
+          }
+        });
       });
       expect(rawResponse).toContain('HTTP/1.1 408 Request Timeout');
     } finally {

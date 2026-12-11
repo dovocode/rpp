@@ -14,7 +14,7 @@
 //! interoperability with browsers, curl, `h3`, `quiche`, and `nghttp3`.
 
 use crate::http::{
-    classify_content_type, BodyStreamRx, DateCache, HttpResponse, PendingRequest,
+    classify_content_type, BodyStreamRx, DateCache, HttpResponse, InFlightIoGuard, PendingRequest,
     RequestDispatcher, ResponseSink, ServerConfig, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON,
     CT_NONE, CT_OCTET, CT_TEXT, CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
 };
@@ -1487,6 +1487,7 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
     };
 
     // Step 7: Dispatch to JS batch bridge
+    let _io_guard = InFlightIoGuard::new(ctx.dispatcher.as_ref());
     let (resp_tx, mut resp_rx) = oneshot::channel();
     let pending = PendingRequest {
         route_id,

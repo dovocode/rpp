@@ -1,6 +1,6 @@
 use crate::http::{
-    handle_http1_connection, DateCache, H2SlotLiveSet, HttpResponse, PendingRequest,
-    RequestDispatcher, ResponseSink, ServerConfig, CT_JSON,
+    handle_http1_connection, DateCache, H2SlotLiveSet, HttpResponse, InFlightIoGuard,
+    PendingRequest, RequestDispatcher, ResponseSink, ServerConfig, CT_JSON,
 };
 use crate::middleware::NativeMiddlewareStack;
 use crate::protocol::{
@@ -254,6 +254,7 @@ fn spawn_h2_body_stream_task<D: RequestDispatcher>(
                 return;
             }
             PreparedDispatch::Pending { pending, ctx: rctx } => {
+                let _io_guard = InFlightIoGuard::new(task_ctx.dispatcher.as_ref());
                 task_ctx.dispatcher.enqueue(pending);
                 let mut resp_rx = rx_slot.unwrap();
                 let body_pump = tokio::spawn(async move {
@@ -376,6 +377,7 @@ fn spawn_h2_body_task<D: RequestDispatcher>(
                 send_h2_stream_response(respond, http_resp, stream_rx);
             }
             PreparedDispatch::Pending { pending, ctx: rctx } => {
+                let _io_guard = InFlightIoGuard::new(task_ctx.dispatcher.as_ref());
                 task_ctx.dispatcher.enqueue(pending);
                 let mut resp_rx = rx_slot.unwrap();
                 let response = tokio::select! {
@@ -843,17 +845,23 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<std::net::U
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .map_err(|e| format!("Failed to create UDP socket for HTTP/3: {e}"))?;
-    socket
-        .set_reuse_address(true)
-        .map_err(|e| format!("Failed to set SO_REUSEADDR on UDP socket: {e}"))?;
     #[cfg(unix)]
-    if reuse_port {
+    {
         socket
-            .set_reuse_port(true)
-            .map_err(|e| format!("Failed to set SO_REUSEPORT on UDP socket: {e}"))?;
+            .set_reuse_address(true)
+            .map_err(|e| format!("Failed to set SO_REUSEADDR on UDP socket: {e}"))?;
+        if reuse_port {
+            socket
+                .set_reuse_port(true)
+                .map_err(|e| format!("Failed to set SO_REUSEPORT on UDP socket: {e}"))?;
+        }
     }
     #[cfg(not(unix))]
-    let _ = reuse_port;
+    {
+        if reuse_port {
+            let _ = socket.set_reuse_address(true);
+        }
+    }
     // Best-effort enlarged UDP buffers to prevent burst drops under high QUIC concurrency
     let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
