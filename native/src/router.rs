@@ -15,6 +15,7 @@ pub const FLAG_NEEDS_QUERY: u32 = 1 << 1;
 pub const FLAG_NEEDS_HEADERS: u32 = 1 << 2;
 pub const FLAG_NEEDS_BODY: u32 = 1 << 3;
 pub const FLAG_NEEDS_PATH: u32 = 1 << 4;
+pub const FLAG_NEEDS_IP: u32 = 1 << 5;
 
 pub const NOT_FOUND_ROUTE_ID: u32 = u32::MAX;
 pub const OPTIONAL_ABSENT_LEN: u32 = u32::MAX;

@@ -24,6 +24,9 @@ import {
   type Context,
   type HttpMethod,
   type ResponseInitLike,
+  type SseEvent,
+  type SseWriter,
+  type StreamWriter,
   type TypedResponse,
 } from './types.js';
 
@@ -44,8 +47,11 @@ export class RppContext<
     THeaders = any,
     TBody = any,
     TResponse = any,
+    TVariables extends Record<string, any> = any,
   >
-  implements Context<TParams, TQuery, THeaders, TBody, TResponse>, TypedResponse<TResponse>
+  implements
+    Context<TParams, TQuery, THeaders, TBody, TResponse, TVariables>,
+    TypedResponse<TResponse>
 {
   readonly [RESPONSE_BRAND] = true as const;
   params: TParams;
@@ -54,9 +60,11 @@ export class RppContext<
   body: TBody;
   method: HttpMethod;
   path: string;
+  ip: string;
   jwt: Record<string, unknown> | undefined;
 
   private _cookiesCache: Record<string, string | undefined> | undefined;
+  private _vars: Record<string, any> | undefined;
 
   _status = 200;
   _ct = CT_TEXT;
@@ -65,6 +73,7 @@ export class RppContext<
   _extraHeaders = '';
   _hasCustomContentType = false;
   _responded = false;
+  _streamProducer: ((writer: StreamWriter) => void | Promise<void>) | null = null;
 
   constructor(
     method: HttpMethod,
@@ -75,6 +84,7 @@ export class RppContext<
     body: TBody,
     defaultStatus = 200,
     jwtClaims?: Record<string, unknown>,
+    ip = '',
   ) {
     this.method = method;
     this.path = path;
@@ -84,6 +94,7 @@ export class RppContext<
     this.body = body;
     this._status = defaultStatus;
     this.jwt = jwtClaims;
+    this.ip = ip;
   }
 
   /** Re-initializes a pooled context for synchronous handlers to avoid per-request allocations. */
@@ -96,6 +107,7 @@ export class RppContext<
     body: TBody,
     defaultStatus: number,
     jwtClaims: Record<string, unknown> | undefined,
+    ip = '',
   ): this {
     this.method = method;
     this.path = path;
@@ -104,7 +116,9 @@ export class RppContext<
     this.headers = headers;
     this.body = body;
     this.jwt = jwtClaims;
+    this.ip = ip;
     this._cookiesCache = undefined;
+    this._vars = undefined;
     this._status = defaultStatus;
     this._ct = CT_TEXT;
     this._body = null;
@@ -112,7 +126,26 @@ export class RppContext<
     this._extraHeaders = '';
     this._hasCustomContentType = false;
     this._responded = false;
+    this._streamProducer = null;
     return this;
+  }
+
+  get var(): Readonly<TVariables> {
+    if (this._vars === undefined) {
+      this._vars = Object.create(null);
+    }
+    return this._vars as Readonly<TVariables>;
+  }
+
+  set<K extends keyof TVariables>(key: K, value: TVariables[K]): void {
+    if (this._vars === undefined) {
+      this._vars = Object.create(null);
+    }
+    this._vars![key as string] = value;
+  }
+
+  get<K extends keyof TVariables>(key: K): TVariables[K] {
+    return this._vars !== undefined ? this._vars[key as string] : (undefined as any);
   }
 
   get cookies(): Record<string, string | undefined> {
@@ -318,6 +351,77 @@ export class RppContext<
     this._responded = true;
     return this as unknown as TypedResponse<void>;
   }
+
+  stream(
+    producer: (writer: StreamWriter) => void | Promise<void>,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<void> {
+    this._applyInit(statusOrInit);
+    this._ct = this._hasCustomContentType ? CT_NONE : CT_OCTET;
+    this._body = null;
+    this._jsonData = undefined;
+    this._streamProducer = producer;
+    this._responded = true;
+    return this as unknown as TypedResponse<void>;
+  }
+
+  sse(
+    producer: (writer: SseWriter) => void | Promise<void>,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<void> {
+    this._applyInit(statusOrInit);
+    if (!this._hasCustomContentType) {
+      this.header('content-type', 'text/event-stream; charset=utf-8');
+    }
+    this.header('cache-control', 'no-cache');
+    this.header('x-accel-buffering', 'no');
+    this._ct = CT_NONE;
+    this._body = null;
+    this._jsonData = undefined;
+    this._streamProducer = (rawWriter) => {
+      const sseWriter: SseWriter = {
+        send(ev: SseEvent | string): boolean {
+          if (typeof ev === 'string') {
+            return rawWriter.write(formatSseData(ev));
+          }
+          let payload = '';
+          if (ev.id !== undefined) payload += `id: ${ev.id}\n`;
+          if (ev.event !== undefined) payload += `event: ${ev.event}\n`;
+          if (ev.retry !== undefined) payload += `retry: ${ev.retry}\n`;
+          const raw = typeof ev.data === 'string' ? ev.data : JSON.stringify(ev.data);
+          payload += formatSseData(raw);
+          return rawWriter.write(payload);
+        },
+        comment(text: string): boolean {
+          return rawWriter.write(`: ${text.replace(/\r?\n/g, ' ')}\n\n`);
+        },
+        close() {
+          rawWriter.close();
+        },
+        get closed() {
+          return rawWriter.closed;
+        },
+        onAbort(cb: () => void) {
+          rawWriter.onAbort(cb);
+        },
+      };
+      return producer(sseWriter);
+    };
+    this._responded = true;
+    return this as unknown as TypedResponse<void>;
+  }
+}
+
+function formatSseData(data: string): string {
+  if (data.indexOf('\n') === -1 && data.indexOf('\r') === -1) {
+    return `data: ${data}\n\n`;
+  }
+  const lines = data.replace(/\r\n/g, '\n').split('\n');
+  let out = '';
+  for (let i = 0; i < lines.length; i++) {
+    out += `data: ${lines[i]}\n`;
+  }
+  return `${out}\n`;
 }
 
 export function createEmptyObject(): Record<string, any> {

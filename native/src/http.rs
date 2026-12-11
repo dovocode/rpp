@@ -1,11 +1,13 @@
 use crate::middleware::{
-    CompressionMiddleware, NativeMiddlewareStack, RateLimitDecision, ENC_DEFLATE, ENC_GZIP,
-    ENC_NONE,
+    encoding_header_value, NativeMiddlewareStack, RateLimitDecision, ENC_BR, ENC_DEFLATE,
+    ENC_GZIP, ENC_NONE, ENC_ZSTD,
 };
 use crate::router::{
-    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_PATH,
-    FLAG_NEEDS_QUERY, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
+    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_IP,
+    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS,
+    NOT_FOUND_ROUTE_ID,
 };
+use crate::ws::{upgrade_and_serve_websocket, WsHub};
 use bytes::{Buf, BytesMut};
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -19,6 +21,7 @@ pub const CT_TEXT: u8 = 0;
 pub const CT_JSON: u8 = 1;
 pub const CT_HTML: u8 = 2;
 pub const CT_OCTET: u8 = 3;
+pub const CT_NONE: u8 = 4;
 pub const CT_TOML: u8 = 5;
 pub const CT_FORM_URLENC: u8 = 6;
 
@@ -110,6 +113,7 @@ pub struct HttpResponse {
     pub content_type: u8,
     pub body: SmallBytes,
     pub extra_headers: Vec<u8>,
+    pub stream_rx: Option<mpsc::UnboundedReceiver<Option<Vec<u8>>>>,
 }
 
 impl HttpResponse {
@@ -120,6 +124,7 @@ impl HttpResponse {
             content_type,
             body: SmallBytes::from_vec(body),
             extra_headers: Vec::new(),
+            stream_rx: None,
         }
     }
 
@@ -130,6 +135,7 @@ impl HttpResponse {
             content_type,
             body: SmallBytes::from_slice(body),
             extra_headers: Vec::new(),
+            stream_rx: None,
         }
     }
 }
@@ -167,6 +173,7 @@ pub struct PendingRequest {
     pub headers: Option<Vec<u8>>,
     pub body: Option<Vec<u8>>,
     pub jwt_payload: Option<Vec<u8>>,
+    pub peer_ip: Option<Vec<u8>>,
     pub resp_tx: ResponseSink,
 }
 
@@ -346,8 +353,18 @@ struct MwReqMeta {
     rate_key_header: Option<String>,
     accept_enc: u8,
     rate_decision: Option<RateLimitDecision>,
+    // Static file conditional / range headers (only populated when static mounts exist)
+    if_none_match: Option<Vec<u8>>,
+    if_modified_since: Option<Vec<u8>>,
+    range_hdr: Option<Vec<u8>>,
+    raw_accept_enc: Option<Vec<u8>>,
+    // WebSocket upgrade headers (only populated when WS routes exist)
+    is_ws_upgrade: bool,
+    ws_key: Option<Vec<u8>>,
+    ws_protocol: Option<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_http1_connection<S, D>(
     mut stream: S,
     peer_ip: String,
@@ -356,6 +373,8 @@ pub async fn handle_http1_connection<S, D>(
     dispatcher: Arc<D>,
     date_cache: Arc<DateCache>,
     config: Arc<ServerConfig>,
+    ws_router: Option<Arc<AppRouter>>,
+    ws_hub: Option<Arc<WsHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -367,6 +386,8 @@ pub async fn handle_http1_connection<S, D>(
     let mut pipe_waiters: Vec<(oneshot::Receiver<HttpResponse>, bool, bool, MwReqMeta)> = Vec::new();
     let timeout = Duration::from_millis(config.keep_alive_timeout_ms);
     let has_native_mw = !middlewares.is_empty();
+    let has_static = !middlewares.static_files.is_empty();
+    let has_ws = ws_router.is_some() && ws_hub.is_some();
     let alt_svc = config.alt_svc_header.as_deref();
 
     macro_rules! flush_pipelined {
@@ -374,7 +395,7 @@ pub async fn handle_http1_connection<S, D>(
             if !pipe_reqs.is_empty() {
                 dispatcher.enqueue_many(&mut pipe_reqs);
                 for (rx, p_is_head, p_conn_close, p_meta) in pipe_waiters.drain(..) {
-                    let response = match rx.await {
+                    let mut response = match rx.await {
                         Ok(r) => r,
                         Err(_) => HttpResponse::simple_slice(
                             500,
@@ -382,16 +403,41 @@ pub async fn handle_http1_connection<S, D>(
                             b"{\"error\":\"Internal Server Error\"}",
                         ),
                     };
-                    write_response(
-                        &mut write_buf,
-                        &response,
-                        &date_cache,
-                        p_is_head,
-                        p_conn_close,
-                        if has_native_mw { Some(&middlewares) } else { None },
-                        if has_native_mw { Some(&p_meta) } else { None },
-                        alt_svc,
-                    );
+                    if let Some(stream_rx) = response.stream_rx.take() {
+                        if !write_buf.is_empty() {
+                            if stream.write_all(&write_buf).await.is_err() {
+                                return;
+                            }
+                            write_buf.clear();
+                        }
+                        if write_stream_response(
+                            &mut stream,
+                            &response,
+                            stream_rx,
+                            &date_cache,
+                            p_is_head,
+                            p_conn_close,
+                            if has_native_mw { Some(&middlewares) } else { None },
+                            if has_native_mw { Some(&p_meta) } else { None },
+                            alt_svc,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    } else {
+                        write_response(
+                            &mut write_buf,
+                            &response,
+                            &date_cache,
+                            p_is_head,
+                            p_conn_close,
+                            if has_native_mw { Some(&middlewares) } else { None },
+                            if has_native_mw { Some(&p_meta) } else { None },
+                            alt_svc,
+                        );
+                    }
                 }
             }
         };
@@ -550,31 +596,58 @@ pub async fn handle_http1_connection<S, D>(
                                         close = false;
                                     }
                                 }
-                            } else if has_native_mw {
-                                if want_cors && h.name.eq_ignore_ascii_case("origin") {
-                                    meta.origin = Some(h.value.to_vec());
-                                } else if want_cors
-                                    && h.name.eq_ignore_ascii_case("access-control-request-headers")
-                                {
-                                    meta.ac_req_headers = Some(h.value.to_vec());
-                                } else if want_jwt && h.name.eq_ignore_ascii_case("authorization") {
-                                    meta.auth_header = Some(h.value.to_vec());
-                                } else if want_jwt_cookie && h.name.eq_ignore_ascii_case("cookie") {
-                                    meta.cookie_header = Some(h.value.to_vec());
-                                } else if want_comp && h.name.eq_ignore_ascii_case("accept-encoding")
-                                {
-                                    meta.accept_enc = CompressionMiddleware::negotiate(h.value);
-                                }
-                                if let Some(rid_name) = req_id_hdr {
-                                    if h.name.eq_ignore_ascii_case(rid_name) {
-                                        meta.req_id_header = Some(h.value.to_vec());
+                            } else {
+                                if has_native_mw {
+                                    if want_cors && h.name.eq_ignore_ascii_case("origin") {
+                                        meta.origin = Some(h.value.to_vec());
+                                    } else if want_cors
+                                        && h.name.eq_ignore_ascii_case("access-control-request-headers")
+                                    {
+                                        meta.ac_req_headers = Some(h.value.to_vec());
+                                    } else if want_jwt && h.name.eq_ignore_ascii_case("authorization") {
+                                        meta.auth_header = Some(h.value.to_vec());
+                                    } else if want_jwt_cookie && h.name.eq_ignore_ascii_case("cookie") {
+                                        meta.cookie_header = Some(h.value.to_vec());
+                                    } else if want_comp
+                                        && h.name.eq_ignore_ascii_case("accept-encoding")
+                                    {
+                                        if let Some(ref comp) = middlewares.compression {
+                                            meta.accept_enc = comp.negotiate(h.value);
+                                        }
+                                    }
+                                    if let Some(rid_name) = req_id_hdr {
+                                        if h.name.eq_ignore_ascii_case(rid_name) {
+                                            meta.req_id_header = Some(h.value.to_vec());
+                                        }
+                                    }
+                                    if let Some(rl_name) = rl_key_hdr {
+                                        if h.name.eq_ignore_ascii_case(rl_name) {
+                                            if let Ok(s) = std::str::from_utf8(h.value) {
+                                                meta.rate_key_header = Some(s.trim().to_string());
+                                            }
+                                        }
                                     }
                                 }
-                                if let Some(rl_name) = rl_key_hdr {
-                                    if h.name.eq_ignore_ascii_case(rl_name) {
-                                        if let Ok(s) = std::str::from_utf8(h.value) {
-                                            meta.rate_key_header = Some(s.trim().to_string());
+                                if has_static {
+                                    if h.name.eq_ignore_ascii_case("if-none-match") {
+                                        meta.if_none_match = Some(h.value.to_vec());
+                                    } else if h.name.eq_ignore_ascii_case("if-modified-since") {
+                                        meta.if_modified_since = Some(h.value.to_vec());
+                                    } else if h.name.eq_ignore_ascii_case("range") {
+                                        meta.range_hdr = Some(h.value.to_vec());
+                                    } else if h.name.eq_ignore_ascii_case("accept-encoding") {
+                                        meta.raw_accept_enc = Some(h.value.to_vec());
+                                    }
+                                }
+                                if has_ws {
+                                    if h.name.eq_ignore_ascii_case("upgrade") {
+                                        if h.value.eq_ignore_ascii_case(b"websocket") {
+                                            meta.is_ws_upgrade = true;
                                         }
+                                    } else if h.name.eq_ignore_ascii_case("sec-websocket-key") {
+                                        meta.ws_key = Some(h.value.to_vec());
+                                    } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                                        meta.ws_protocol = Some(h.value.to_vec());
                                     }
                                 }
                             }
@@ -752,9 +825,10 @@ pub async fn handle_http1_connection<S, D>(
                             }
                             let resp = HttpResponse {
                                 status: 204,
-                                content_type: 4, // CT_NONE
+                                content_type: CT_NONE,
                                 body: SmallBytes::Empty,
                                 extra_headers: extra,
+                                stream_rx: None,
                             };
                             write_response(
                                 &mut write_buf,
@@ -841,7 +915,96 @@ pub async fn handle_http1_connection<S, D>(
                 }
             }
 
+            // Native Rust WebSocket Upgrade (RFC 6455) before HTTP routing
+            if has_ws && method_idx == METHOD_GET && mw_meta.is_ws_upgrade {
+                if let (Some(ref ws_key), Some(ref ws_r), Some(ref hub)) =
+                    (&mw_meta.ws_key, &ws_router, &ws_hub)
+                {
+                    if let Some(ws_match) = ws_r.lookup(METHOD_GET, path_str) {
+                        flush_pipelined!();
+                        if !write_buf.is_empty() {
+                            if stream.write_all(&write_buf).await.is_err() {
+                                return;
+                            }
+                            write_buf.clear();
+                        }
+                        let mut hdrs_map = serde_json::Map::new();
+                        for &(n_off, n_len, v_off, v_len) in &hdr_spans[..hdr_count] {
+                            if let (Ok(k), Ok(v)) = (
+                                std::str::from_utf8(&read_buf[n_off as usize..(n_off + n_len) as usize]),
+                                std::str::from_utf8(&read_buf[v_off as usize..(v_off + v_len) as usize]),
+                            ) {
+                                hdrs_map.insert(
+                                    k.to_ascii_lowercase(),
+                                    serde_json::Value::String(v.to_string()),
+                                );
+                            }
+                        }
+                        let params_b64 = base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            ws_match.params.as_bytes(),
+                        );
+                        let meta_json = serde_json::json!({
+                            "path": path_str,
+                            "query": raw_query_slice.and_then(|q| std::str::from_utf8(q).ok()).unwrap_or(""),
+                            "headers": hdrs_map,
+                            "ip": peer_ip,
+                            "paramCount": ws_match.params.count(),
+                            "paramsB64": params_b64,
+                        })
+                        .to_string();
+                        let ws_key_owned = ws_key.clone();
+                        let ws_proto_owned = mw_meta.ws_protocol.clone();
+                        let ws_route_id = ws_match.entry.id;
+                        read_buf.advance(total_consumed);
+                        let leftover = read_buf.split().to_vec();
+                        let ws_io = crate::h2_h3::PrefixedStream::new(leftover, stream);
+                        upgrade_and_serve_websocket(
+                            ws_io,
+                            &ws_key_owned,
+                            ws_proto_owned.as_deref(),
+                            ws_route_id,
+                            meta_json,
+                            Arc::clone(hub),
+                            shutdown,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+
             let matched = router.lookup(method_idx, path_str);
+
+            // Native Rust Static File Serving (zero JS/V8 wakeup!)
+            if matched.is_none() && has_static {
+                if let Some(static_resp) = middlewares.static_files.try_serve(
+                    method_idx,
+                    path_str,
+                    mw_meta.if_none_match.as_deref(),
+                    mw_meta.if_modified_since.as_deref(),
+                    mw_meta.range_hdr.as_deref(),
+                    mw_meta.raw_accept_enc.as_deref(),
+                ) {
+                    flush_pipelined!();
+                    read_buf.advance(total_consumed);
+                    write_response(
+                        &mut write_buf,
+                        &static_resp,
+                        &date_cache,
+                        is_head,
+                        conn_close,
+                        if has_native_mw { Some(&middlewares) } else { None },
+                        if has_native_mw { Some(&mw_meta) } else { None },
+                        alt_svc,
+                    );
+                    if conn_close {
+                        close_after = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
 
             match matched {
                 None if !router.has_custom_not_found && !router.has_global_middleware => {
@@ -959,6 +1122,12 @@ pub async fn handle_http1_connection<S, D>(
                         }
                     }
 
+                    let owned_peer_ip = if (flags & FLAG_NEEDS_IP) != 0 {
+                        Some(peer_ip.as_bytes().to_vec())
+                    } else {
+                        None
+                    };
+
                     let (resp_tx, resp_rx) = oneshot::channel();
                     let pending = PendingRequest {
                         route_id,
@@ -971,6 +1140,7 @@ pub async fn handle_http1_connection<S, D>(
                         headers: packed_headers,
                         body: body_bytes,
                         jwt_payload,
+                        peer_ip: owned_peer_ip,
                         resp_tx: ResponseSink::Oneshot(resp_tx),
                     };
 
@@ -986,7 +1156,7 @@ pub async fn handle_http1_connection<S, D>(
                         // Non-pipelined fast path: zero Vec overhead
                         dispatcher.enqueue(pending);
 
-                        let response = match resp_rx.await {
+                        let mut response = match resp_rx.await {
                             Ok(r) => r,
                             Err(_) => HttpResponse::simple_slice(
                                 500,
@@ -995,16 +1165,41 @@ pub async fn handle_http1_connection<S, D>(
                             ),
                         };
 
-                        write_response(
-                            &mut write_buf,
-                            &response,
-                            &date_cache,
-                            is_head,
-                            conn_close,
-                            if has_native_mw { Some(&middlewares) } else { None },
-                            if has_native_mw { Some(&mw_meta) } else { None },
-                            alt_svc,
-                        );
+                        if let Some(stream_rx) = response.stream_rx.take() {
+                            if !write_buf.is_empty() {
+                                if stream.write_all(&write_buf).await.is_err() {
+                                    return;
+                                }
+                                write_buf.clear();
+                            }
+                            if write_stream_response(
+                                &mut stream,
+                                &response,
+                                stream_rx,
+                                &date_cache,
+                                is_head,
+                                conn_close,
+                                if has_native_mw { Some(&middlewares) } else { None },
+                                if has_native_mw { Some(&mw_meta) } else { None },
+                                alt_svc,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                        } else {
+                            write_response(
+                                &mut write_buf,
+                                &response,
+                                &date_cache,
+                                is_head,
+                                conn_close,
+                                if has_native_mw { Some(&middlewares) } else { None },
+                                if has_native_mw { Some(&mw_meta) } else { None },
+                                alt_svc,
+                            );
+                        }
                     }
                 }
             }
@@ -1140,11 +1335,17 @@ fn write_response(
     let body_allowed = !is_head && resp.status != 204 && resp.status != 304;
     let resp_body = resp.body.as_slice();
 
-    // Optional native Rust gzip/deflate compression on Tokio worker thread
+    // Optional native Rust br/zstd/gzip/deflate compression on Tokio worker thread
     let mut compressed_body: Option<Vec<u8>> = None;
     let mut content_enc_hdr: Option<&'static [u8]> = None;
 
-    if body_allowed && resp.content_type != CT_OCTET {
+    let extra_has_encoding = !resp.extra_headers.is_empty()
+        && resp
+            .extra_headers
+            .windows(17)
+            .any(|w| w.eq_ignore_ascii_case(b"content-encoding:"));
+
+    if body_allowed && resp.content_type != CT_OCTET && !extra_has_encoding {
         if let (Some(mws), Some(meta)) = (middlewares, mw_meta) {
             if meta.accept_enc != ENC_NONE {
                 if let Some(ref comp) = mws.compression {
@@ -1152,9 +1353,20 @@ fn write_response(
                         if encoded.len() < resp_body.len() {
                             compressed_body = Some(encoded);
                             content_enc_hdr = match meta.accept_enc {
-                                ENC_GZIP => Some(b"content-encoding: gzip\r\nvary: accept-encoding\r\n"),
-                                ENC_DEFLATE => Some(b"content-encoding: deflate\r\nvary: accept-encoding\r\n"),
-                                _ => None,
+                                ENC_BR => Some(b"content-encoding: br\r\nvary: accept-encoding\r\n"),
+                                ENC_ZSTD => {
+                                    Some(b"content-encoding: zstd\r\nvary: accept-encoding\r\n")
+                                }
+                                ENC_GZIP => {
+                                    Some(b"content-encoding: gzip\r\nvary: accept-encoding\r\n")
+                                }
+                                ENC_DEFLATE => {
+                                    Some(b"content-encoding: deflate\r\nvary: accept-encoding\r\n")
+                                }
+                                _ => {
+                                    let _ = encoding_header_value(meta.accept_enc);
+                                    None
+                                }
                             };
                         }
                     }
@@ -1193,7 +1405,13 @@ fn write_response(
         out.extend_from_slice(alt_svc);
     }
 
-    if resp.status != 204 && resp.status != 304 {
+    let extra_has_cl = !resp.extra_headers.is_empty()
+        && resp
+            .extra_headers
+            .windows(15)
+            .any(|w| w.eq_ignore_ascii_case(b"content-length:"));
+
+    if resp.status != 204 && resp.status != 304 && !extra_has_cl {
         out.extend_from_slice(b"content-length: ");
         let mut itoa_buf = itoa::Buffer::new();
         out.extend_from_slice(itoa_buf.format(final_body.len()).as_bytes());
@@ -1233,6 +1451,91 @@ fn write_response(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn write_stream_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    resp: &HttpResponse,
+    mut rx: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    date_cache: &DateCache,
+    is_head: bool,
+    conn_close: bool,
+    middlewares: Option<&NativeMiddlewareStack>,
+    mw_meta: Option<&MwReqMeta>,
+    alt_svc_header: Option<&[u8]>,
+) -> std::io::Result<()> {
+    let mut head = Vec::with_capacity(512);
+    if let Some(line) = status_line(resp.status) {
+        head.extend_from_slice(line);
+    } else {
+        head.extend_from_slice(b"HTTP/1.1 ");
+        let mut itoa_buf = itoa::Buffer::new();
+        head.extend_from_slice(itoa_buf.format(resp.status).as_bytes());
+        head.extend_from_slice(b" OK\r\n");
+    }
+    match resp.content_type {
+        CT_TEXT => head.extend_from_slice(b"content-type: text/plain; charset=utf-8\r\n"),
+        CT_JSON => head.extend_from_slice(b"content-type: application/json; charset=utf-8\r\n"),
+        CT_HTML => head.extend_from_slice(b"content-type: text/html; charset=utf-8\r\n"),
+        CT_OCTET => head.extend_from_slice(b"content-type: application/octet-stream\r\n"),
+        CT_TOML => head.extend_from_slice(b"content-type: application/toml; charset=utf-8\r\n"),
+        CT_FORM_URLENC => head
+            .extend_from_slice(b"content-type: application/x-www-form-urlencoded; charset=utf-8\r\n"),
+        _ => {}
+    }
+    if let Some(alt_svc) = alt_svc_header {
+        head.extend_from_slice(alt_svc);
+    }
+    head.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    date_cache.write_to(&mut head);
+    if conn_close {
+        head.extend_from_slice(b"connection: close\r\n");
+    }
+    if let (Some(mws), Some(meta)) = (middlewares, mw_meta) {
+        if let Some(ref cors) = mws.cors {
+            cors.write_response_headers(meta.origin.as_deref(), &mut head);
+        }
+        if let Some(ref sec) = mws.security_headers {
+            sec.write_headers(&mut head);
+        }
+        if let (Some(ref rl), Some(ref dec)) = (&mws.rate_limiter, &meta.rate_decision) {
+            rl.write_headers(dec, &mut head);
+        }
+        if let Some(ref rid) = mws.request_id {
+            rid.write_header(meta.req_id_header.as_deref(), &mut head);
+        }
+    }
+    if !resp.extra_headers.is_empty() {
+        head.extend_from_slice(&resp.extra_headers);
+    }
+    head.extend_from_slice(b"\r\n");
+    stream.write_all(&head).await?;
+    stream.flush().await?;
+
+    if is_head || resp.status == 204 || resp.status == 304 {
+        return Ok(());
+    }
+
+    let mut chunk_buf = Vec::with_capacity(1024);
+    while let Some(maybe_chunk) = rx.recv().await {
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        chunk_buf.clear();
+        let hex = format!("{:x}\r\n", chunk.len());
+        chunk_buf.extend_from_slice(hex.as_bytes());
+        chunk_buf.extend_from_slice(&chunk);
+        chunk_buf.extend_from_slice(b"\r\n");
+        stream.write_all(&chunk_buf).await?;
+        stream.flush().await?;
+    }
+    stream.write_all(b"0\r\n\r\n").await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 #[inline]
 fn status_line(status: u16) -> Option<&'static [u8]> {
     Some(match status {
@@ -1240,6 +1543,7 @@ fn status_line(status: u16) -> Option<&'static [u8]> {
         201 => b"HTTP/1.1 201 Created\r\n",
         202 => b"HTTP/1.1 202 Accepted\r\n",
         204 => b"HTTP/1.1 204 No Content\r\n",
+        206 => b"HTTP/1.1 206 Partial Content\r\n",
         301 => b"HTTP/1.1 301 Moved Permanently\r\n",
         302 => b"HTTP/1.1 302 Found\r\n",
         304 => b"HTTP/1.1 304 Not Modified\r\n",
@@ -1253,6 +1557,7 @@ fn status_line(status: u16) -> Option<&'static [u8]> {
         409 => b"HTTP/1.1 409 Conflict\r\n",
         413 => b"HTTP/1.1 413 Payload Too Large\r\n",
         415 => b"HTTP/1.1 415 Unsupported Media Type\r\n",
+        416 => b"HTTP/1.1 416 Range Not Satisfiable\r\n",
         422 => b"HTTP/1.1 422 Unprocessable Entity\r\n",
         429 => b"HTTP/1.1 429 Too Many Requests\r\n",
         431 => b"HTTP/1.1 431 Request Header Fields Too Large\r\n",

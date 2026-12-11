@@ -1,21 +1,20 @@
 use crate::http::{
     classify_content_type, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
-    ResponseSink, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_OCTET, CT_TEXT, CT_TOML,
-    IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
+    ResponseSink, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_NONE, CT_OCTET, CT_TEXT,
+    CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
 };
 use crate::middleware::{
-    CompressionMiddleware, NativeMiddlewareStack, RateLimitDecision, ENC_DEFLATE, ENC_GZIP,
-    ENC_NONE,
+    encoding_header_value, NativeMiddlewareStack, RateLimitDecision, ENC_NONE,
 };
 use crate::router::{
-    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_PATH,
-    FLAG_NEEDS_QUERY, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
+    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_IP,
+    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
 };
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Response, StatusCode, Uri};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 static CL_CACHE: OnceLock<Vec<HeaderValue>> = OnceLock::new();
 
@@ -137,10 +136,10 @@ where
         } else {
             None
         };
-        if middlewares.compression.is_some() {
+        if let Some(ref comp) = middlewares.compression {
             accept_enc = headers
                 .get(http::header::ACCEPT_ENCODING)
-                .map(|v| CompressionMiddleware::negotiate(v.as_bytes()))
+                .map(|v| comp.negotiate(v.as_bytes()))
                 .unwrap_or(ENC_NONE);
         }
         let req_id_header = middlewares
@@ -163,9 +162,10 @@ where
                     }
                     let resp = HttpResponse {
                         status: 204,
-                        content_type: 4,
+                        content_type: CT_NONE,
                         body: SmallBytes::Empty,
                         extra_headers: extra,
+                        stream_rx: None,
                     };
                     return PreparedDispatch::Immediate(build_http_response(
                         resp,
@@ -240,6 +240,34 @@ where
     }
 
     let matched = router.lookup(method_idx, path_str);
+
+    // Native Rust static file serving on HTTP/2 (zero JS/V8 wakeup!)
+    if matched.is_none() && !middlewares.static_files.is_empty() {
+        let inm = headers.get(http::header::IF_NONE_MATCH).map(|v| v.as_bytes());
+        let ims = headers
+            .get(http::header::IF_MODIFIED_SINCE)
+            .map(|v| v.as_bytes());
+        let rng = headers.get(http::header::RANGE).map(|v| v.as_bytes());
+        let ae = headers
+            .get(http::header::ACCEPT_ENCODING)
+            .map(|v| v.as_bytes());
+        if let Some(static_resp) = middlewares
+            .static_files
+            .try_serve(method_idx, path_str, inm, ims, rng, ae)
+        {
+            return PreparedDispatch::Immediate(build_http_response(
+                static_resp,
+                date_cache,
+                is_head,
+                if has_native_mw { Some(middlewares) } else { None },
+                origin_owned.as_deref(),
+                rate_decision.as_ref(),
+                req_id_owned.as_deref(),
+                accept_enc,
+                alt_svc_hv,
+            ));
+        }
+    }
 
     match matched {
         None if !router.has_custom_not_found && !router.has_global_middleware => {
@@ -331,6 +359,12 @@ where
                 }
             }
 
+            let owned_peer_ip = if (flags & FLAG_NEEDS_IP) != 0 {
+                Some(peer_ip.as_bytes().to_vec())
+            } else {
+                None
+            };
+
             let resp_tx = make_sink();
             let pending = PendingRequest {
                 route_id,
@@ -343,6 +377,7 @@ where
                 headers: packed_headers,
                 body: body_bytes,
                 jwt_payload,
+                peer_ip: owned_peer_ip,
                 resp_tx,
             };
 
@@ -363,13 +398,30 @@ where
 
 #[inline]
 pub fn finalize_http_response(
-    resp: HttpResponse,
+    mut resp: HttpResponse,
     ctx: &ResponseBuildCtx,
     middlewares: &NativeMiddlewareStack,
     date_cache: &DateCache,
     alt_svc_hv: Option<&HeaderValue>,
-) -> (Response<()>, Bytes) {
-    build_http_response(
+) -> (
+    Response<()>,
+    Bytes,
+    Option<mpsc::UnboundedReceiver<Option<Vec<u8>>>>,
+) {
+    let stream_rx = resp.stream_rx.take();
+    if stream_rx.is_some() {
+        let head = build_http_stream_head(
+            &resp,
+            date_cache,
+            if ctx.has_native_mw { Some(middlewares) } else { None },
+            ctx.origin.as_deref(),
+            ctx.rate_decision.as_ref(),
+            ctx.req_id_header.as_deref(),
+            alt_svc_hv,
+        );
+        return (head, Bytes::new(), stream_rx);
+    }
+    let (head, body) = build_http_response(
         resp,
         date_cache,
         ctx.is_head,
@@ -379,10 +431,11 @@ pub fn finalize_http_response(
         ctx.req_id_header.as_deref(),
         ctx.accept_enc,
         alt_svc_hv,
-    )
+    );
+    (head, body, None)
 }
 
-/// Async single-request wrapper used by bodyful HTTP/2 and HTTP/3 streams.
+/// Async single-request wrapper used by bodyful HTTP/2 streams.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_http_request<D: RequestDispatcher>(
     method_str: &str,
@@ -395,7 +448,11 @@ pub async fn dispatch_http_request<D: RequestDispatcher>(
     dispatcher: &Arc<D>,
     date_cache: &DateCache,
     alt_svc_hv: Option<&HeaderValue>,
-) -> (Response<()>, Bytes) {
+) -> (
+    Response<()>,
+    Bytes,
+    Option<mpsc::UnboundedReceiver<Option<Vec<u8>>>>,
+) {
     let mut rx_slot: Option<oneshot::Receiver<HttpResponse>> = None;
     match prepare_http_request_with_sink(
         method_str,
@@ -413,7 +470,7 @@ pub async fn dispatch_http_request<D: RequestDispatcher>(
             ResponseSink::Oneshot(tx)
         },
     ) {
-        PreparedDispatch::Immediate(out) => out,
+        PreparedDispatch::Immediate((head, body)) => (head, body, None),
         PreparedDispatch::Pending { pending, ctx } => {
             dispatcher.enqueue(pending);
             let response = match rx_slot.unwrap().await {
@@ -498,17 +555,20 @@ fn build_http_response(
     let mut compressed: Option<Vec<u8>> = None;
     let mut enc_val: Option<&'static str> = None;
 
-    if body_allowed && resp.content_type != CT_OCTET && accept_enc != ENC_NONE {
+    let extra_has_encoding = !resp.extra_headers.is_empty()
+        && resp
+            .extra_headers
+            .windows(17)
+            .any(|w| w.eq_ignore_ascii_case(b"content-encoding:"));
+
+    if body_allowed && resp.content_type != CT_OCTET && accept_enc != ENC_NONE && !extra_has_encoding
+    {
         if let Some(mws) = middlewares {
             if let Some(ref comp) = mws.compression {
                 if let Some(encoded) = comp.compress(accept_enc, resp_body_slice) {
                     if encoded.len() < resp_body_slice.len() {
                         compressed = Some(encoded);
-                        enc_val = match accept_enc {
-                            ENC_GZIP => Some("gzip"),
-                            ENC_DEFLATE => Some("deflate"),
-                            _ => None,
-                        };
+                        enc_val = encoding_header_value(accept_enc);
                     }
                 }
             }
@@ -582,7 +642,13 @@ fn build_http_response(
         hdrs.insert(HeaderName::from_static("alt-svc"), alt_svc.clone());
     }
 
-    if resp.status != 204 && resp.status != 304 {
+    let extra_has_cl = !resp.extra_headers.is_empty()
+        && resp
+            .extra_headers
+            .windows(15)
+            .any(|w| w.eq_ignore_ascii_case(b"content-length:"));
+
+    if resp.status != 204 && resp.status != 304 && !extra_has_cl {
         hdrs.insert(
             http::header::CONTENT_LENGTH,
             content_length_header_value(final_bytes.len()),
@@ -613,4 +679,84 @@ fn build_http_response(
     }
 
     (http_resp, final_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_http_stream_head(
+    resp: &HttpResponse,
+    date_cache: &DateCache,
+    middlewares: Option<&NativeMiddlewareStack>,
+    origin: Option<&[u8]>,
+    rate_decision: Option<&RateLimitDecision>,
+    req_id_header: Option<&[u8]>,
+    alt_svc_hv: Option<&HeaderValue>,
+) -> Response<()> {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    let mut http_resp = Response::new(());
+    *http_resp.status_mut() = status;
+    let hdrs = http_resp.headers_mut();
+    hdrs.reserve(8);
+    match resp.content_type {
+        CT_TEXT => {
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+        }
+        CT_JSON => {
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+        }
+        CT_HTML => {
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+        }
+        CT_OCTET => {
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+        }
+        CT_TOML => {
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/toml; charset=utf-8"),
+            );
+        }
+        CT_FORM_URLENC => {
+            hdrs.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded; charset=utf-8"),
+            );
+        }
+        _ => {}
+    }
+    if let Some(alt_svc) = alt_svc_hv {
+        hdrs.insert(HeaderName::from_static("alt-svc"), alt_svc.clone());
+    }
+    hdrs.insert(http::header::DATE, date_cache.current_date_header_value());
+    if let Some(mws) = middlewares {
+        let mut mw_buf = Vec::with_capacity(256);
+        if let Some(ref cors) = mws.cors {
+            cors.write_response_headers(origin, &mut mw_buf);
+        }
+        if let Some(ref sec) = mws.security_headers {
+            sec.write_headers(&mut mw_buf);
+        }
+        if let (Some(ref rl), Some(dec)) = (&mws.rate_limiter, rate_decision) {
+            rl.write_headers(dec, &mut mw_buf);
+        }
+        if let Some(ref rid) = mws.request_id {
+            rid.write_header(req_id_header, &mut mw_buf);
+        }
+        append_raw_header_lines(&mw_buf, hdrs);
+    }
+    if !resp.extra_headers.is_empty() {
+        append_raw_header_lines(&resp.extra_headers, hdrs);
+    }
+    http_resp
 }

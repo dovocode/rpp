@@ -11,6 +11,7 @@ export {
   StringSchema,
 } from './builders.js';
 export { compileSchema, escStr } from './compiler.js';
+export { defToJsonSchema, schemaLikeToJsonSchema } from './json-schema.js';
 export {
   SchemaError,
   type BinaryCheck,

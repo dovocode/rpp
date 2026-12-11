@@ -20,6 +20,13 @@ import {
   type SpawnedWorker,
 } from './cluster.js';
 import { createEmptyObject, RppContext } from './context.js';
+import { generateOpenApiDocument, renderDocsHtml } from '../openapi/index.js';
+import {
+  compileInMemoryMatcher,
+  resolveClientIp,
+  tryServeStaticInMemory,
+  type StoredStaticMount,
+} from './in-memory.js';
 import {
   CT_JSON,
   CT_NONE,
@@ -27,6 +34,7 @@ import {
   CT_TEXT,
   FLAG_NEEDS_BODY,
   FLAG_NEEDS_HEADERS,
+  FLAG_NEEDS_IP,
   FLAG_NEEDS_PARAMS,
   FLAG_NEEDS_PATH,
   FLAG_NEEDS_QUERY,
@@ -44,6 +52,10 @@ import {
   REQ_FLAG_BODY_VALIDATED,
   REQ_META_STRIDE,
   RES_META_STRIDE,
+  WS_EVENT_BINARY,
+  WS_EVENT_CLOSE,
+  WS_EVENT_OPEN,
+  WS_EVENT_TEXT,
   type NativeServerInstance,
 } from './native.js';
 import { parsePackedHeaders, parseQueryString } from './query.js';
@@ -54,6 +66,7 @@ import {
   type CompressionOptions,
   type Context,
   type CorsMiddlewareOptions,
+  type DocsOptions,
   type ErrorHandler,
   type ExtractPathParams,
   type Http3RequestOptions,
@@ -62,11 +75,13 @@ import {
   type HttpProtocol,
   type InferSchemaInputOr,
   type InferSchemaOr,
+  type JoinPath,
   type JwtMiddlewareOptions,
   type ListenAddress,
   type ListenOptions,
   type Middleware,
   type NotFoundHandler,
+  type OpenApiOptions,
   type RateLimitOptions,
   type RouteDefRecord,
   type RouteHandler,
@@ -74,8 +89,12 @@ import {
   type RouteSchemas,
   type SecurityHeadersOptions,
   type ServerOptions,
+  type StaticOptions,
+  type StreamWriter,
   type TypedResponse,
   type UnwrapResponse,
+  type WebSocketConnection,
+  type WebSocketHandlers,
 } from './types.js';
 import {
   createWasmMiddleware,
@@ -103,6 +122,53 @@ interface CompiledValidatorFn {
   ) => StandardSchemaV1.Result<any> | Promise<StandardSchemaV1.Result<any>>;
 }
 
+interface ScopedMiddlewareEntry {
+  prefix: string | null;
+  mw: Middleware<any>;
+}
+
+function normalizePathPrefix(prefix: string): string {
+  if (!prefix || prefix === '/') return '';
+  let p = prefix.startsWith('/') ? prefix : `/${prefix}`;
+  if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+  return p;
+}
+
+function joinRoutePaths(prefix: string, path: string): string {
+  const cleanPrefix = normalizePathPrefix(prefix);
+  if (!cleanPrefix) return path.startsWith('/') ? path : `/${path}`;
+  if (!path || path === '/') return cleanPrefix;
+  return path.startsWith('/') ? `${cleanPrefix}${path}` : `${cleanPrefix}/${path}`;
+}
+
+function matchesMiddlewareScope(scope: string | null, path: string): boolean {
+  if (scope === null || scope === '*' || scope === '/*') return true;
+  if (scope.endsWith('/*')) {
+    const base = scope.slice(0, -2);
+    if (!base) return true;
+    return path === base || path.startsWith(`${base}/`);
+  }
+  if (scope.endsWith('*')) {
+    const base = scope.slice(0, -1);
+    return path.startsWith(base);
+  }
+  const clean = normalizePathPrefix(scope);
+  if (!clean) return true;
+  return path === clean || path.startsWith(`${clean}/`);
+}
+
+interface InternalWsRoute {
+  id: number;
+  pattern: string;
+  paramNames: string[];
+  hasOptionalParams: boolean;
+  makeSingleParam: ((v: string) => Record<string, string>) | null;
+  makePackedParams:
+    | ((buf: FastBuffer, off: number, readUtf8: (start: number, end: number) => string) => Record<string, string | undefined>)
+    | null;
+  handlers: WebSocketHandlers<any, any>;
+}
+
 interface InternalRoute {
   id: number;
   method: HttpMethod;
@@ -126,7 +192,10 @@ interface InternalRoute {
   headersValidator: CompiledValidatorFn | null;
   bodyValidator: CompiledValidatorFn | null;
   stringify: ((v: any) => string) | null;
-  handler: RouteHandler<any, any, any, any, any>;
+  handler: RouteHandler<any, any, any, any, any, any>;
+  routeMiddlewares: Middleware<any>[];
+  effectiveMiddlewares: Middleware<any>[];
+  schemasMeta?: RouteSchemas<any, any, any, any, any, any>;
 }
 
 function compileValidator(schema: StandardSchemaV1 | undefined): CompiledValidatorFn | null {
@@ -288,6 +357,7 @@ function detectHandlerFlags(
   paramCount: number,
   schemas: RouteSchemas | undefined,
   handler: Function,
+  trustProxy?: ServerOptions['trustProxy'],
 ): number {
   let flags = 0;
   if (paramCount > 0 || schemas?.params) flags |= FLAG_NEEDS_PARAMS;
@@ -300,6 +370,10 @@ function detectHandlerFlags(
   }
 
   const src = handler.toString();
+  if (/\.\s*ip\b|\{\s*[^}]*\bip\b/.test(src)) {
+    flags |= FLAG_NEEDS_IP;
+    if (trustProxy) flags |= FLAG_NEEDS_HEADERS;
+  }
   if (src.includes('query')) flags |= FLAG_NEEDS_QUERY;
   if (src.includes('headers') || src.includes('reqHeader') || src.includes('cookie')) {
     flags |= FLAG_NEEDS_HEADERS;
@@ -313,7 +387,7 @@ function detectHandlerFlags(
   if (ctxName) {
     const passThroughRe = new RegExp(`[,(]\\s*${ctxName}\\s*[,)]`);
     if (passThroughRe.test(src)) {
-      flags |= FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS | FLAG_NEEDS_PATH;
+      flags |= FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS | FLAG_NEEDS_PATH | FLAG_NEEDS_IP;
       if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
         flags |= FLAG_NEEDS_BODY;
       }
@@ -350,13 +424,21 @@ function isTypedResponse(val: unknown): val is TypedResponse<unknown> {
   return typeof val === 'object' && val !== null && RESPONSE_BRAND in val;
 }
 
-export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
+export class Rpp<
+  TRoutes extends Record<string, RouteDefRecord> = {},
+  TVariables extends Record<string, any> = Record<string, any>,
+  TPrefix extends string = '',
+> {
   readonly _routesType!: TRoutes;
+  readonly _variablesType!: TVariables;
 
-  private readonly options: ServerOptions;
+  private readonly serverOptions: ServerOptions;
   private readonly routes: InternalRoute[] = [];
-  private readonly middlewares: Middleware[] = [];
+  private readonly staticMounts: StoredStaticMount[] = [];
+  private readonly wsRoutes: InternalWsRoute[] = [];
+  private readonly middlewareEntries: ScopedMiddlewareEntry[] = [];
   private readonly pendingWasmMiddlewares: Array<{
+    prefix: string | null;
     source: WasmSource;
     handlerOrOptions?: WasmHandlerFn<any> | WasmMiddlewareOptions<any>;
   }> = [];
@@ -366,20 +448,41 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
   private compressionConfig: CompressionOptions | null = null;
   private requestIdHeader: string | null = null;
   private jwtAuthConfigJson: string | null = null;
-  private errorHandler: ErrorHandler | null = null;
-  private notFoundHandler: NotFoundHandler | null = null;
+  private errorHandler: ErrorHandler<TVariables> | null = null;
+  private notFoundHandler: NotFoundHandler<TVariables> | null = null;
   private nativeServer: NativeServerInstance | null = null;
   private clusterWorkers: Worker[] = [];
   private denoWakeTimer: ReturnType<typeof setInterval> | null = null;
   private listening = false;
   private prefix = '';
 
-  constructor(options: ServerOptions = {}) {
-    this.options = options;
+  constructor(options: ServerOptions = {}, prefix = '') {
+    this.serverOptions = options;
+    this.prefix = normalizePathPrefix(prefix);
   }
 
-  use(middleware: Middleware): this {
-    this.middlewares.push(middleware);
+  /**
+   * Register global middleware (`app.use(mw)`) or path-scoped middleware (`app.use('/admin/*', mw1, mw2)`).
+   * Path-scoped middlewares are pre-bound only to matching routes, so unrelated routes keep zero middleware overhead.
+   */
+  use(...middlewares: Middleware<TVariables>[]): this;
+  use(pathPattern: string, ...middlewares: Middleware<TVariables>[]): this;
+  use(
+    pathOrMw: string | Middleware<TVariables>,
+    ...rest: Middleware<TVariables>[]
+  ): this {
+    if (typeof pathOrMw === 'string') {
+      const scoped = this.prefix ? joinRoutePaths(this.prefix, pathOrMw) : pathOrMw;
+      for (const mw of rest) {
+        this.middlewareEntries.push({ prefix: scoped, mw });
+      }
+    } else {
+      const scope = this.prefix ? `${this.prefix}/*` : null;
+      this.middlewareEntries.push({ prefix: scope, mw: pathOrMw });
+      for (const mw of rest) {
+        this.middlewareEntries.push({ prefix: scope, mw });
+      }
+    }
     return this;
   }
 
@@ -391,7 +494,11 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     source: WasmSource,
     handlerOrOptions?: WasmHandlerFn<TExports> | WasmMiddlewareOptions<TExports>,
   ): this {
-    this.pendingWasmMiddlewares.push({ source, handlerOrOptions });
+    this.pendingWasmMiddlewares.push({
+      prefix: this.prefix ? `${this.prefix}/*` : null,
+      source,
+      handlerOrOptions,
+    });
     return this;
   }
 
@@ -466,8 +573,117 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
   }
 
   /** Enables native Rust gzip/deflate response compression on Tokio worker threads. */
+  /**
+   * Enables native Rust response compression (`br`, `zstd`, `gzip`, `deflate`) on Tokio I/O threads.
+   */
   compress(options: CompressionOptions = {}): this {
     this.compressionConfig = options;
+    return this;
+  }
+
+  /**
+   * Serves static files directly from Rust (zero JS/V8 wakeup) with ETag, 304, Last-Modified,
+   * byte-range 206, MIME detection, directory traversal protection, precompressed `.br`/`.zst`/`.gz`,
+   * and optional SPA fallback.
+   */
+  static(prefix: string, rootDir: string, options: StaticOptions = {}): this {
+    if (this.listening) {
+      throw new Error('Cannot add static mounts after server has started listening');
+    }
+    const mountedPrefix = this.prefix ? joinRoutePaths(this.prefix, prefix) : prefix;
+    this.staticMounts.push({ prefix: mountedPrefix, root: rootDir, options });
+    return this;
+  }
+
+  /**
+   * Registers a native Rust RFC 6455 WebSocket route with typed path parameters and built-in Rust pub/sub.
+   */
+  ws<
+    Path extends string,
+    TData extends Record<string, unknown> = Record<string, unknown>,
+  >(
+    path: Path,
+    handlers: WebSocketHandlers<ExtractPathParams<JoinPath<TPrefix, Path>>, TData>,
+  ): this {
+    if (this.listening) {
+      throw new Error('Cannot register WebSocket routes after server has started listening');
+    }
+    const fullPattern = joinRoutePaths(this.prefix, path);
+    const { paramNames, hasOptionalParams, optionalFlags } = parseRouteParams(fullPattern);
+    const makeSingleParam =
+      paramNames.length === 1 && !hasOptionalParams
+        ? (new Function(
+            'v',
+            `return { ${formatPropKey(paramNames[0]!)}: v };`,
+          ) as (v: string) => Record<string, string>)
+        : null;
+    const makePackedParams =
+      paramNames.length > 1 || (paramNames.length === 1 && hasOptionalParams)
+        ? compilePackedParamsFactory(paramNames, optionalFlags)
+        : null;
+    this.wsRoutes.push({
+      id: this.wsRoutes.length,
+      pattern: fullPattern,
+      paramNames,
+      hasOptionalParams,
+      makeSingleParam,
+      makePackedParams,
+      handlers,
+    });
+    return this;
+  }
+
+  /**
+   * Publishes a message to all WebSockets subscribed to `topic` directly in Rust.
+   * Returns the number of sockets delivered to.
+   */
+  publish(topic: string, data: string | Uint8Array | ArrayBuffer): number {
+    if (!this.nativeServer) return 0;
+    if (typeof data === 'string') {
+      return this.nativeServer.wsPublish(topic, data, false, null);
+    }
+    const buf =
+      data instanceof Uint8Array
+        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        : Buffer.from(new Uint8Array(data));
+    return this.nativeServer.wsPublish(topic, buf, true, null);
+  }
+
+  /**
+   * Generates a complete OpenAPI 3.1.0 specification directly from registered routes and schemas.
+   */
+  openapi(options: OpenApiOptions = {}): Record<string, unknown> {
+    return generateOpenApiDocument(
+      this.routes.map((r) => ({
+        method: r.method,
+        pattern: r.pattern,
+        defaultStatus: r.defaultStatus,
+        paramNames: r.paramNames,
+        hasOptionalParams: r.hasOptionalParams,
+        schemas: r.schemasMeta,
+      })),
+      options,
+    );
+  }
+
+  /**
+   * Registers an OpenAPI 3.1 JSON spec endpoint (default `'/openapi.json'`) and an interactive
+   * API reference UI (default `'/docs'`).
+   */
+  docs(path = '/docs', options: DocsOptions = {}): this {
+    const specPath = options.specPath ?? '/openapi.json';
+    const title = options.title ?? '@dovocode/rpp API Reference';
+    let cachedSpecJson: string | null = null;
+    this.registerInternal('GET', specPath, undefined, (c) => {
+      if (cachedSpecJson === null) {
+        cachedSpecJson = JSON.stringify(this.openapi(options));
+      }
+      c.header('content-type', 'application/json; charset=utf-8');
+      return c.text(cachedSpecJson);
+    });
+    const fullSpecUrl = joinRoutePaths(this.prefix, specPath);
+    const html = renderDocsHtml(fullSpecUrl, title);
+    this.registerInternal('GET', path, undefined, (c) => c.html(html));
     return this;
   }
 
@@ -495,45 +711,119 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     return this;
   }
 
-  onError(handler: ErrorHandler): this {
+  onError(handler: ErrorHandler<TVariables>): this {
     this.errorHandler = handler;
     return this;
   }
 
-  notFound(handler: NotFoundHandler): this {
+  notFound(handler: NotFoundHandler<TVariables>): this {
     this.notFoundHandler = handler;
     return this;
   }
 
+  /**
+   * Returns a new `Rpp` router scoped under `prefix` (e.g. `const api = rpp().basePath('/api/v1')`).
+   * All routes and middlewares registered on the returned instance are prefixed and fully typed.
+   */
+  basePath<Prefix extends string>(
+    prefix: Prefix,
+  ): Rpp<TRoutes, TVariables, JoinPath<TPrefix, Prefix>> {
+    const nextPrefix = joinRoutePaths(this.prefix, prefix);
+    const child = new Rpp<TRoutes, TVariables, JoinPath<TPrefix, Prefix>>(
+      this.serverOptions,
+      nextPrefix,
+    );
+    for (const r of this.routes) child.routes.push({ ...r });
+    for (const s of this.staticMounts) child.staticMounts.push({ ...s });
+    for (const ws of this.wsRoutes) child.wsRoutes.push({ ...ws });
+    for (const m of this.middlewareEntries) child.middlewareEntries.push({ ...m });
+    for (const w of this.pendingWasmMiddlewares) child.pendingWasmMiddlewares.push({ ...w });
+    child.corsConfigJson = this.corsConfigJson;
+    child.securityHeadersJson = this.securityHeadersJson;
+    child.rateLimitConfig = this.rateLimitConfig;
+    child.compressionConfig = this.compressionConfig;
+    child.requestIdHeader = this.requestIdHeader;
+    child.jwtAuthConfigJson = this.jwtAuthConfigJson;
+    child.errorHandler = this.errorHandler;
+    child.notFoundHandler = this.notFoundHandler;
+    return child;
+  }
+
+  /**
+   * Mounts a sub-router under `prefix`, preserving sub-router middlewares (scoped to `prefix`)
+   * and full end-to-end TypeScript route inference for `createClient<typeof app>`.
+   */
   route<Prefix extends string, SubRoutes extends Record<string, RouteDefRecord>>(
     prefix: Prefix,
-    subApp: Rpp<SubRoutes>,
+    subApp: Rpp<SubRoutes, any, any>,
   ): Rpp<
     TRoutes & {
       [K in keyof SubRoutes as K extends `${infer M} ${infer P}`
-        ? `${M} ${Prefix}${P extends '/' ? '' : P}`
+        ? `${M} ${JoinPath<JoinPath<TPrefix, Prefix>, P>}`
         : never]: SubRoutes[K];
-    }
+    },
+    TVariables,
+    TPrefix
   > {
-    const cleanPrefix = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
+    const mountedPrefix = joinRoutePaths(this.prefix, prefix);
+    const subScopedMws: ScopedMiddlewareEntry[] = [];
+    for (const entry of subApp.middlewareEntries) {
+      const combinedScope =
+        entry.prefix === null
+          ? mountedPrefix
+            ? `${mountedPrefix}/*`
+            : null
+          : joinRoutePaths(mountedPrefix, entry.prefix);
+      subScopedMws.push({ prefix: combinedScope, mw: entry.mw });
+      this.middlewareEntries.push({ prefix: combinedScope, mw: entry.mw });
+    }
+    for (const w of subApp.pendingWasmMiddlewares) {
+      const combinedScope =
+        w.prefix === null
+          ? mountedPrefix
+            ? `${mountedPrefix}/*`
+            : null
+          : joinRoutePaths(mountedPrefix, w.prefix);
+      this.pendingWasmMiddlewares.push({ ...w, prefix: combinedScope });
+    }
+    for (const s of subApp.staticMounts) {
+      this.staticMounts.push({
+        prefix: joinRoutePaths(mountedPrefix, s.prefix),
+        root: s.root,
+        options: s.options,
+      });
+    }
+    for (const ws of subApp.wsRoutes) {
+      this.ws(joinRoutePaths(prefix, ws.pattern) as any, ws.handlers);
+    }
     for (const r of subApp.routes) {
-      const joinedPath =
-        r.pattern === '/' ? (cleanPrefix || '/') : `${cleanPrefix}${r.pattern}`;
-      this.registerInternal(
-        r.method,
-        joinedPath,
-        {
-          params: undefined,
-          query: undefined,
-          headers: undefined,
-          body: undefined,
-          response: undefined,
-        },
-        r.handler,
-        r,
-      );
+      const joinedPath = joinRoutePaths(prefix, r.pattern);
+      this.registerInternal(r.method, joinedPath, undefined, r.handler, r);
     }
     return this as any;
+  }
+
+  /**
+   * Ergonomic scoped route group builder:
+   * ```ts
+   * const app = rpp().group('/v1', (v1) => v1.use(auth).get('/me', ...));
+   * ```
+   */
+  group<Prefix extends string, SubRoutes extends Record<string, RouteDefRecord>>(
+    prefix: Prefix,
+    configure: (sub: Rpp<{}, TVariables, ''>) => Rpp<SubRoutes, any, any>,
+  ): Rpp<
+    TRoutes & {
+      [K in keyof SubRoutes as K extends `${infer M} ${infer P}`
+        ? `${M} ${JoinPath<JoinPath<TPrefix, Prefix>, P>}`
+        : never]: SubRoutes[K];
+    },
+    TVariables,
+    TPrefix
+  > {
+    const sub = new Rpp<{}, TVariables, ''>(this.serverOptions);
+    const configured = configure(sub);
+    return this.route(prefix, configured) as any;
   }
 
   // Overloads for GET
@@ -541,24 +831,27 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     path: Path,
     handler: (
       c: Context<
-        ExtractPathParams<Path>,
+        ExtractPathParams<JoinPath<TPrefix, Path>>,
         Record<string, string | undefined>,
         Record<string, string | undefined>,
         unknown,
-        unknown
+        unknown,
+        TVariables
       >,
     ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'GET', Path>,
+        RouteKey<'GET', JoinPath<TPrefix, Path>>,
         {
-          params: ExtractPathParams<Path>;
+          params: ExtractPathParams<JoinPath<TPrefix, Path>>;
           query: Record<string, string | undefined>;
           body: never;
           response: UnwrapResponse<TReturn>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   get<
     Path extends string,
@@ -569,35 +862,39 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     TReturn = unknown,
   >(
     path: Path,
-    schemas: RouteSchemas<TParams, TQuery, THeaders, undefined, TResponse>,
+    schemas: RouteSchemas<TParams, TQuery, THeaders, undefined, TResponse, TVariables>,
     handler: TResponse extends StandardSchemaV1
       ? RouteHandler<
-          InferSchemaOr<TParams, ExtractPathParams<Path>>,
+          InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
           InferSchemaOr<TQuery, Record<string, string | undefined>>,
           InferSchemaOr<THeaders, Record<string, string | undefined>>,
           undefined,
-          StandardSchemaV1.InferOutput<TResponse>
+          StandardSchemaV1.InferOutput<TResponse>,
+          TVariables
         >
       : (
           c: Context<
-            InferSchemaOr<TParams, ExtractPathParams<Path>>,
+            InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
             InferSchemaOr<TQuery, Record<string, string | undefined>>,
             InferSchemaOr<THeaders, Record<string, string | undefined>>,
             undefined,
-            unknown
+            unknown,
+            TVariables
           >,
         ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'GET', Path>,
+        RouteKey<'GET', JoinPath<TPrefix, Path>>,
         {
-          params: InferSchemaInputOr<TParams, ExtractPathParams<Path>>;
+          params: InferSchemaInputOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>;
           query: InferSchemaInputOr<TQuery, Record<string, string | undefined>>;
           body: never;
           response: InferSchemaOr<TResponse, UnwrapResponse<TReturn>>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   get(path: string, schemasOrHandler: any, maybeHandler?: any): any {
     return this.addMethodRoute('GET', path, schemasOrHandler, maybeHandler);
@@ -608,24 +905,27 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     path: Path,
     handler: (
       c: Context<
-        ExtractPathParams<Path>,
+        ExtractPathParams<JoinPath<TPrefix, Path>>,
         Record<string, string | undefined>,
         Record<string, string | undefined>,
         unknown,
-        unknown
+        unknown,
+        TVariables
       >,
     ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'POST', Path>,
+        RouteKey<'POST', JoinPath<TPrefix, Path>>,
         {
-          params: ExtractPathParams<Path>;
+          params: ExtractPathParams<JoinPath<TPrefix, Path>>;
           query: Record<string, string | undefined>;
           body: unknown;
           response: UnwrapResponse<TReturn>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   post<
     Path extends string,
@@ -637,35 +937,39 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     TReturn = unknown,
   >(
     path: Path,
-    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse>,
+    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse, TVariables>,
     handler: TResponse extends StandardSchemaV1
       ? RouteHandler<
-          InferSchemaOr<TParams, ExtractPathParams<Path>>,
+          InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
           InferSchemaOr<TQuery, Record<string, string | undefined>>,
           InferSchemaOr<THeaders, Record<string, string | undefined>>,
           InferSchemaOr<TBody, unknown>,
-          StandardSchemaV1.InferOutput<TResponse>
+          StandardSchemaV1.InferOutput<TResponse>,
+          TVariables
         >
       : (
           c: Context<
-            InferSchemaOr<TParams, ExtractPathParams<Path>>,
+            InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
             InferSchemaOr<TQuery, Record<string, string | undefined>>,
             InferSchemaOr<THeaders, Record<string, string | undefined>>,
             InferSchemaOr<TBody, unknown>,
-            unknown
+            unknown,
+            TVariables
           >,
         ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'POST', Path>,
+        RouteKey<'POST', JoinPath<TPrefix, Path>>,
         {
-          params: InferSchemaInputOr<TParams, ExtractPathParams<Path>>;
+          params: InferSchemaInputOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>;
           query: InferSchemaInputOr<TQuery, Record<string, string | undefined>>;
           body: InferSchemaInputOr<TBody, unknown>;
           response: InferSchemaOr<TResponse, UnwrapResponse<TReturn>>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   post(path: string, schemasOrHandler: any, maybeHandler?: any): any {
     return this.addMethodRoute('POST', path, schemasOrHandler, maybeHandler);
@@ -676,24 +980,27 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     path: Path,
     handler: (
       c: Context<
-        ExtractPathParams<Path>,
+        ExtractPathParams<JoinPath<TPrefix, Path>>,
         Record<string, string | undefined>,
         Record<string, string | undefined>,
         unknown,
-        unknown
+        unknown,
+        TVariables
       >,
     ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'PUT', Path>,
+        RouteKey<'PUT', JoinPath<TPrefix, Path>>,
         {
-          params: ExtractPathParams<Path>;
+          params: ExtractPathParams<JoinPath<TPrefix, Path>>;
           query: Record<string, string | undefined>;
           body: unknown;
           response: UnwrapResponse<TReturn>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   put<
     Path extends string,
@@ -705,35 +1012,39 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     TReturn = unknown,
   >(
     path: Path,
-    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse>,
+    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse, TVariables>,
     handler: TResponse extends StandardSchemaV1
       ? RouteHandler<
-          InferSchemaOr<TParams, ExtractPathParams<Path>>,
+          InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
           InferSchemaOr<TQuery, Record<string, string | undefined>>,
           InferSchemaOr<THeaders, Record<string, string | undefined>>,
           InferSchemaOr<TBody, unknown>,
-          StandardSchemaV1.InferOutput<TResponse>
+          StandardSchemaV1.InferOutput<TResponse>,
+          TVariables
         >
       : (
           c: Context<
-            InferSchemaOr<TParams, ExtractPathParams<Path>>,
+            InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
             InferSchemaOr<TQuery, Record<string, string | undefined>>,
             InferSchemaOr<THeaders, Record<string, string | undefined>>,
             InferSchemaOr<TBody, unknown>,
-            unknown
+            unknown,
+            TVariables
           >,
         ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'PUT', Path>,
+        RouteKey<'PUT', JoinPath<TPrefix, Path>>,
         {
-          params: InferSchemaInputOr<TParams, ExtractPathParams<Path>>;
+          params: InferSchemaInputOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>;
           query: InferSchemaInputOr<TQuery, Record<string, string | undefined>>;
           body: InferSchemaInputOr<TBody, unknown>;
           response: InferSchemaOr<TResponse, UnwrapResponse<TReturn>>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   put(path: string, schemasOrHandler: any, maybeHandler?: any): any {
     return this.addMethodRoute('PUT', path, schemasOrHandler, maybeHandler);
@@ -744,24 +1055,27 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     path: Path,
     handler: (
       c: Context<
-        ExtractPathParams<Path>,
+        ExtractPathParams<JoinPath<TPrefix, Path>>,
         Record<string, string | undefined>,
         Record<string, string | undefined>,
         unknown,
-        unknown
+        unknown,
+        TVariables
       >,
     ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'PATCH', Path>,
+        RouteKey<'PATCH', JoinPath<TPrefix, Path>>,
         {
-          params: ExtractPathParams<Path>;
+          params: ExtractPathParams<JoinPath<TPrefix, Path>>;
           query: Record<string, string | undefined>;
           body: unknown;
           response: UnwrapResponse<TReturn>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   patch<
     Path extends string,
@@ -773,35 +1087,39 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     TReturn = unknown,
   >(
     path: Path,
-    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse>,
+    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse, TVariables>,
     handler: TResponse extends StandardSchemaV1
       ? RouteHandler<
-          InferSchemaOr<TParams, ExtractPathParams<Path>>,
+          InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
           InferSchemaOr<TQuery, Record<string, string | undefined>>,
           InferSchemaOr<THeaders, Record<string, string | undefined>>,
           InferSchemaOr<TBody, unknown>,
-          StandardSchemaV1.InferOutput<TResponse>
+          StandardSchemaV1.InferOutput<TResponse>,
+          TVariables
         >
       : (
           c: Context<
-            InferSchemaOr<TParams, ExtractPathParams<Path>>,
+            InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
             InferSchemaOr<TQuery, Record<string, string | undefined>>,
             InferSchemaOr<THeaders, Record<string, string | undefined>>,
             InferSchemaOr<TBody, unknown>,
-            unknown
+            unknown,
+            TVariables
           >,
         ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'PATCH', Path>,
+        RouteKey<'PATCH', JoinPath<TPrefix, Path>>,
         {
-          params: InferSchemaInputOr<TParams, ExtractPathParams<Path>>;
+          params: InferSchemaInputOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>;
           query: InferSchemaInputOr<TQuery, Record<string, string | undefined>>;
           body: InferSchemaInputOr<TBody, unknown>;
           response: InferSchemaOr<TResponse, UnwrapResponse<TReturn>>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   patch(path: string, schemasOrHandler: any, maybeHandler?: any): any {
     return this.addMethodRoute('PATCH', path, schemasOrHandler, maybeHandler);
@@ -812,24 +1130,27 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     path: Path,
     handler: (
       c: Context<
-        ExtractPathParams<Path>,
+        ExtractPathParams<JoinPath<TPrefix, Path>>,
         Record<string, string | undefined>,
         Record<string, string | undefined>,
         unknown,
-        unknown
+        unknown,
+        TVariables
       >,
     ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'DELETE', Path>,
+        RouteKey<'DELETE', JoinPath<TPrefix, Path>>,
         {
-          params: ExtractPathParams<Path>;
+          params: ExtractPathParams<JoinPath<TPrefix, Path>>;
           query: Record<string, string | undefined>;
           body: unknown;
           response: UnwrapResponse<TReturn>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   delete<
     Path extends string,
@@ -841,35 +1162,39 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     TReturn = unknown,
   >(
     path: Path,
-    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse>,
+    schemas: RouteSchemas<TParams, TQuery, THeaders, TBody, TResponse, TVariables>,
     handler: TResponse extends StandardSchemaV1
       ? RouteHandler<
-          InferSchemaOr<TParams, ExtractPathParams<Path>>,
+          InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
           InferSchemaOr<TQuery, Record<string, string | undefined>>,
           InferSchemaOr<THeaders, Record<string, string | undefined>>,
           InferSchemaOr<TBody, unknown>,
-          StandardSchemaV1.InferOutput<TResponse>
+          StandardSchemaV1.InferOutput<TResponse>,
+          TVariables
         >
       : (
           c: Context<
-            InferSchemaOr<TParams, ExtractPathParams<Path>>,
+            InferSchemaOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>,
             InferSchemaOr<TQuery, Record<string, string | undefined>>,
             InferSchemaOr<THeaders, Record<string, string | undefined>>,
             InferSchemaOr<TBody, unknown>,
-            unknown
+            unknown,
+            TVariables
           >,
         ) => TReturn,
   ): Rpp<
     TRoutes &
       Record<
-        RouteKey<'DELETE', Path>,
+        RouteKey<'DELETE', JoinPath<TPrefix, Path>>,
         {
-          params: InferSchemaInputOr<TParams, ExtractPathParams<Path>>;
+          params: InferSchemaInputOr<TParams, ExtractPathParams<JoinPath<TPrefix, Path>>>;
           query: InferSchemaInputOr<TQuery, Record<string, string | undefined>>;
           body: InferSchemaInputOr<TBody, unknown>;
           response: InferSchemaOr<TResponse, UnwrapResponse<TReturn>>;
         }
-      >
+      >,
+    TVariables,
+    TPrefix
   >;
   delete(path: string, schemasOrHandler: any, maybeHandler?: any): any {
     return this.addMethodRoute('DELETE', path, schemasOrHandler, maybeHandler);
@@ -877,6 +1202,10 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
 
   head(path: string, schemasOrHandler: any, maybeHandler?: any): this {
     return this.addMethodRoute('HEAD', path, schemasOrHandler, maybeHandler);
+  }
+
+  options(path: string, schemasOrHandler: any, maybeHandler?: any): this {
+    return this.addMethodRoute('OPTIONS', path, schemasOrHandler, maybeHandler);
   }
 
   optionsRoute(path: string, schemasOrHandler: any, maybeHandler?: any): this {
@@ -918,7 +1247,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     clonedFrom?: InternalRoute,
   ): void {
     const id = this.routes.length;
-    const fullPattern = this.prefix ? `${this.prefix}${pattern}` : pattern;
+    const fullPattern = joinRoutePaths(this.prefix, pattern);
     const { paramNames, hasOptionalParams, optionalFlags } = parseRouteParams(fullPattern);
 
     const makeSingleParam =
@@ -943,6 +1272,8 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
         hasOptionalParams,
         makeSingleParam,
         makePackedParams,
+        routeMiddlewares: [...clonedFrom.routeMiddlewares],
+        effectiveMiddlewares: [],
       });
       return;
     }
@@ -954,7 +1285,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
 
     let bodySchemaJson: string | null = null;
     const allowNative =
-      (schemas?.nativeValidation ?? this.options.nativeValidation ?? true) === true;
+      (schemas?.nativeValidation ?? this.serverOptions.nativeValidation ?? true) === true;
     if (allowNative && schemas?.body && isRppSchema(schemas.body)) {
       const ir = schemas.body.toNativeIR();
       if (ir !== null) {
@@ -970,7 +1301,13 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     const flags =
       schemas?.flags !== undefined
         ? schemas.flags
-        : detectHandlerFlags(method, paramNames.length, schemas, handler);
+        : detectHandlerFlags(
+            method,
+            paramNames.length,
+            schemas,
+            handler,
+            this.serverOptions.trustProxy,
+          );
 
     const expectsBinaryBody = Boolean(
       schemas?.body && isRppSchema(schemas.body) && schemas.body._def.kind === 'binary',
@@ -1000,6 +1337,9 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       bodyValidator,
       stringify,
       handler,
+      routeMiddlewares: schemas?.use ? [...schemas.use] : [],
+      effectiveMiddlewares: [],
+      schemasMeta: schemas,
     });
   }
 
@@ -1051,26 +1391,26 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       ? true
       : targetWorkers > 1
         ? true
-        : (listenOpts?.reusePort ?? this.options.reusePort ?? false);
+        : (listenOpts?.reusePort ?? this.serverOptions.reusePort ?? false);
     const effectiveIoThreads = workerInfo
       ? workerInfo.ioThreads
       : targetWorkers > 1
-        ? resolvePerWorkerIoThreads(targetWorkers, this.options.workerThreads)
-        : (this.options.workerThreads ?? null);
+        ? resolvePerWorkerIoThreads(targetWorkers, this.serverOptions.workerThreads)
+        : (this.serverOptions.workerThreads ?? null);
 
     // Compile & attach any pending WASM middlewares once before binding
     if (this.pendingWasmMiddlewares.length > 0) {
       for (const entry of this.pendingWasmMiddlewares) {
         const mw = await createWasmMiddleware(entry.source, entry.handlerOrOptions);
-        this.middlewares.push(mw);
+        this.middlewareEntries.push({ prefix: entry.prefix, mw });
       }
       this.pendingWasmMiddlewares.length = 0;
     }
 
     const binding = loadNativeBinding();
     const native = new binding.NativeServer(
-      this.options.maxBodyBytes ?? null,
-      this.options.keepAliveTimeoutMs ?? null,
+      this.serverOptions.maxBodyBytes ?? null,
+      this.serverOptions.keepAliveTimeoutMs ?? null,
     );
 
     if (this.corsConfigJson !== null) {
@@ -1091,7 +1431,144 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       native.enableCompression(
         this.compressionConfig.threshold ?? 1024,
         this.compressionConfig.level ?? 4,
+        this.compressionConfig.encodings ? [...this.compressionConfig.encodings] : null,
       );
+    }
+    for (const sm of this.staticMounts) {
+      native.addStaticMount(
+        JSON.stringify({
+          prefix: sm.prefix,
+          root: sm.root,
+          index: sm.options.index === false ? null : (sm.options.index ?? 'index.html'),
+          disable_index: sm.options.index === false,
+          max_age: sm.options.maxAge ?? 0,
+          immutable: sm.options.immutable === true,
+          dotfiles: sm.options.dotfiles ?? 'ignore',
+          precompressed: sm.options.precompressed ?? true,
+          spa_fallback: sm.options.spaFallback ?? null,
+        }),
+      );
+    }
+    const trustProxy = this.serverOptions.trustProxy;
+    if (this.wsRoutes.length > 0) {
+      const wsRoutes = this.wsRoutes;
+      for (const wr of wsRoutes) {
+        native.addWsRoute(wr.pattern, wr.id);
+      }
+      const activeSockets = new Map<number, WebSocketConnection<any, any>>();
+      native.setWsCallback((eventType, wsId, routeId, payloadOrCode, metaOrReason) => {
+        const wsRoute = wsRoutes[routeId];
+        if (!wsRoute) return;
+        if (eventType === WS_EVENT_OPEN) {
+          let meta: any = {};
+          try {
+            meta = metaOrReason ? JSON.parse(metaOrReason) : {};
+          } catch {}
+          let params: any = EMPTY_OBJ;
+          const pCount = Number(meta.paramCount ?? 0);
+          if (pCount > 0 && typeof meta.paramsB64 === 'string') {
+            const pBuf = Buffer.from(meta.paramsB64, 'base64') as FastBuffer;
+            const readP = (s: number, e: number) => pBuf.toString('utf8', s, e);
+            if (wsRoute.makeSingleParam) {
+              params = wsRoute.makeSingleParam(readP(0, pBuf.length));
+            } else if (wsRoute.makePackedParams) {
+              params = wsRoute.makePackedParams(pBuf, 0, readP);
+            }
+          }
+          const headers: Record<string, string | undefined> = meta.headers ?? EMPTY_OBJ;
+          const query: Record<string, string | undefined> = meta.query
+            ? parseQueryString(String(meta.query))
+            : EMPTY_OBJ;
+          const rawIp = String(meta.ip ?? '');
+          const conn: WebSocketConnection<any, any> = {
+            id: wsId,
+            path: String(meta.path ?? wsRoute.pattern),
+            params,
+            query,
+            headers,
+            ip: resolveClientIp(rawIp, headers, trustProxy),
+            data: {},
+            send(data: string | Uint8Array | ArrayBuffer): boolean {
+              if (typeof data === 'string') {
+                return native.wsSend(wsId, data, false);
+              }
+              const buf =
+                data instanceof Uint8Array
+                  ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+                  : Buffer.from(new Uint8Array(data));
+              return native.wsSend(wsId, buf, true);
+            },
+            close(code?: number, reason?: string): void {
+              native.wsClose(wsId, code ?? 1000, reason ?? '');
+            },
+            subscribe(topic: string): void {
+              native.wsSubscribe(wsId, topic);
+            },
+            unsubscribe(topic: string): void {
+              native.wsUnsubscribe(wsId, topic);
+            },
+            publish(
+              topic: string,
+              data: string | Uint8Array | ArrayBuffer,
+              includeSelf = false,
+            ): number {
+              const excl = includeSelf ? null : wsId;
+              if (typeof data === 'string') {
+                return native.wsPublish(topic, data, false, excl);
+              }
+              const buf =
+                data instanceof Uint8Array
+                  ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+                  : Buffer.from(new Uint8Array(data));
+              return native.wsPublish(topic, buf, true, excl);
+            },
+          };
+          activeSockets.set(wsId, conn);
+          if (wsRoute.handlers.open) {
+            try {
+              const r = wsRoute.handlers.open(conn);
+              if (isThenable(r)) {
+                r.catch((err) => wsRoute.handlers.error?.(conn, err));
+              }
+            } catch (err) {
+              wsRoute.handlers.error?.(conn, err);
+            }
+          }
+        } else if (eventType === WS_EVENT_TEXT || eventType === WS_EVENT_BINARY) {
+          const conn = activeSockets.get(wsId);
+          if (!conn || !wsRoute.handlers.message) return;
+          const isBin = eventType === WS_EVENT_BINARY;
+          const payload = isBin
+            ? new Uint8Array(
+                (payloadOrCode as Buffer).buffer,
+                (payloadOrCode as Buffer).byteOffset,
+                (payloadOrCode as Buffer).byteLength,
+              )
+            : String(payloadOrCode ?? '');
+          try {
+            const r = wsRoute.handlers.message(conn, payload, isBin);
+            if (isThenable(r)) {
+              r.catch((err) => wsRoute.handlers.error?.(conn, err));
+            }
+          } catch (err) {
+            wsRoute.handlers.error?.(conn, err);
+          }
+        } else if (eventType === WS_EVENT_CLOSE) {
+          const conn = activeSockets.get(wsId);
+          activeSockets.delete(wsId);
+          if (!conn || !wsRoute.handlers.close) return;
+          const code = typeof payloadOrCode === 'number' ? payloadOrCode : 1000;
+          const reason = metaOrReason ?? '';
+          try {
+            const r = wsRoute.handlers.close(conn, code, reason);
+            if (isThenable(r)) {
+              r.catch((err) => wsRoute.handlers.error?.(conn, err));
+            }
+          } catch (err) {
+            wsRoute.handlers.error?.(conn, err);
+          }
+        }
+      });
     }
     if (this.requestIdHeader !== null) {
       native.enableRequestId(this.requestIdHeader);
@@ -1100,14 +1577,25 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       native.enableJwtAuth(this.jwtAuthConfigJson);
     }
 
-    const hasGlobalMw = this.middlewares.length > 0;
-    native.setHasGlobalMiddleware(hasGlobalMw);
+    const hasAnyGlobalMw = this.middlewareEntries.some((m) => m.prefix === null);
+    native.setHasGlobalMiddleware(hasAnyGlobalMw);
     native.setHasCustomNotFound(this.notFoundHandler !== null);
 
     for (const route of this.routes) {
-      const effectiveFlags = hasGlobalMw
-        ? route.flags | FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS | FLAG_NEEDS_PATH
-        : route.flags;
+      const matched: Middleware<any>[] = [];
+      for (const entry of this.middlewareEntries) {
+        if (matchesMiddlewareScope(entry.prefix, route.pattern)) {
+          matched.push(entry.mw);
+        }
+      }
+      for (const rmw of route.routeMiddlewares) {
+        matched.push(rmw);
+      }
+      route.effectiveMiddlewares = matched;
+      const effectiveFlags =
+        matched.length > 0
+          ? route.flags | FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS | FLAG_NEEDS_PATH | FLAG_NEEDS_IP
+          : route.flags;
       native.addRoute(
         route.method,
         route.pattern,
@@ -1146,8 +1634,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     );
 
     const routes = this.routes;
-    const middlewares = this.middlewares;
-    const hasMiddleware = middlewares.length > 0;
+    const middlewareEntries = this.middlewareEntries;
     const errorHandler = this.errorHandler;
     const notFoundHandler = this.notFoundHandler;
 
@@ -1384,6 +1871,76 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       };
     };
 
+    const startNativeStream = (reqId: number, ctx: RppContext): void => {
+      const producer = ctx._streamProducer;
+      if (!producer) return;
+      const started = native.startStream(
+        reqId,
+        ctx._status,
+        ctx._hasCustomContentType ? CT_NONE : ctx._ct,
+        ctx._extraHeaders || null,
+      );
+      if (!started) return;
+
+      let closed = false;
+      const abortCbs: Array<() => void> = [];
+      const markClosed = () => {
+        if (closed) return;
+        closed = true;
+        native.streamEnd(reqId);
+        for (const cb of abortCbs) {
+          try {
+            cb();
+          } catch {}
+        }
+      };
+
+      const writer: StreamWriter = {
+        write(chunk: string | Uint8Array): boolean {
+          if (closed) return false;
+          const ok =
+            typeof chunk === 'string'
+              ? native.streamWrite(reqId, chunk)
+              : native.streamWrite(
+                  reqId,
+                  Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+                );
+          if (!ok) markClosed();
+          return ok;
+        },
+        writeln(line: string): boolean {
+          return this.write(`${line}\n`);
+        },
+        close() {
+          markClosed();
+        },
+        get closed() {
+          return closed;
+        },
+        onAbort(cb: () => void) {
+          if (closed) {
+            cb();
+          } else {
+            abortCbs.push(cb);
+          }
+        },
+      };
+
+      try {
+        const res = producer(writer);
+        if (isThenable(res)) {
+          res.then(
+            () => markClosed(),
+            () => markClosed(),
+          );
+        } else {
+          markClosed();
+        }
+      } catch {
+        markClosed();
+      }
+    };
+
     const sendAsyncSerialized = (
       reqId: number,
       result: unknown,
@@ -1391,6 +1948,10 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       stringify: ((v: any) => string) | null,
       defaultStatus = 200,
     ): void => {
+      if (ctx !== null && ctx._streamProducer !== null) {
+        startNativeStream(reqId, ctx);
+        return;
+      }
       const out = serializeResult(result, ctx, stringify, defaultStatus);
       const bodyPayload =
         typeof out.body === 'string'
@@ -1498,6 +2059,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     };
 
     const runWithMiddleware = (
+      mws: readonly Middleware<any>[],
       ctx: RppContext,
       finalFn: (c: RppContext) => unknown,
     ): unknown => {
@@ -1505,10 +2067,10 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       const dispatch = (i: number): unknown => {
         if (i <= idx) throw new Error('next() called multiple times');
         idx = i;
-        if (i === middlewares.length) {
+        if (i === mws.length) {
           return finalFn(ctx);
         }
-        const mw = middlewares[i]!;
+        const mw = mws[i]!;
         return mw(ctx, () => dispatch(i + 1) as any);
       };
       return dispatch(0);
@@ -1551,7 +2113,15 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
             const nfFn = notFoundHandler
               ? (c: RppContext) => notFoundHandler(c)
               : (c: RppContext) => c.json({ error: 'Not Found' }, 404);
-            const result = hasMiddleware ? runWithMiddleware(ctx, nfFn) : nfFn(ctx);
+            const matchedNfMws: Middleware<any>[] = [];
+            for (let m = 0; m < middlewareEntries.length; m++) {
+              const entry = middlewareEntries[m]!;
+              if (matchesMiddlewareScope(entry.prefix, path)) {
+                matchedNfMws.push(entry.mw);
+              }
+            }
+            const result =
+              matchedNfMws.length > 0 ? runWithMiddleware(matchedNfMws, ctx, nfFn) : nfFn(ctx);
             if (isThenable(result)) {
               resMeta[i * RES_META_STRIDE] = 0;
               result.then(
@@ -1569,9 +2139,11 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
         }
 
         const route = routes[routeId]!;
+        const routeMws = route.effectiveMiddlewares;
+        const hasRouteMw = routeMws.length > 0;
 
         // Ultra-fast path: zero-arg route with no schemas and no middleware (e.g., () => 'pong')
-        if (!hasMiddleware && !route.hasSchemas && route.zeroArgHandler) {
+        if (!hasRouteMw && !route.hasSchemas && route.zeroArgHandler) {
           try {
             const result = (route.handler as () => unknown)();
             if (typeof result === 'string') {
@@ -1687,6 +2259,13 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
           jwtLen > 0
             ? (JSON.parse(readReqUtf8(jwtOff, jwtOff + jwtLen)) as Record<string, unknown>)
             : undefined;
+
+        // Extract direct peer IP (only packed when FLAG_NEEDS_IP is set)
+        const ipOff = reqMeta[base + 16]!;
+        const ipLen = reqMeta[base + 17]!;
+        const rawIp = ipLen > 0 ? readReqUtf8(ipOff, ipOff + ipLen) : '';
+        const clientIp =
+          rawIp.length > 0 || trustProxy ? resolveClientIp(rawIp, headers, trustProxy) : '';
 
         // Extract body (supports JSON, TOML, URL-encoded form, multipart/form-data, binary, text)
         let body: any = undefined;
@@ -1940,10 +2519,11 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
                   body,
                   route.defaultStatus,
                   jwtClaims,
+                  clientIp,
                 );
                 try {
-                  const res = hasMiddleware
-                    ? runWithMiddleware(ctx, route.handler)
+                  const res = hasRouteMw
+                    ? runWithMiddleware(routeMws, ctx, route.handler)
                     : route.handler(ctx);
                   if (isThenable(res)) {
                     res.then(
@@ -1968,6 +2548,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
                   body,
                   route.defaultStatus,
                   jwtClaims,
+                  clientIp,
                 );
                 handleRouteErrorAsync(reqId, err, ctx);
               },
@@ -1978,7 +2559,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
 
         // Execute route handler (reuse pooled RppContext on sync non-middleware hot path)
         let ctx: RppContext;
-        if (!hasMiddleware) {
+        if (!hasRouteMw) {
           if (pooledCtx !== null) {
             ctx = pooledCtx._reset(
               method,
@@ -1989,6 +2570,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
               body,
               route.defaultStatus,
               jwtClaims,
+              clientIp,
             );
           } else {
             ctx = new RppContext(
@@ -2000,6 +2582,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
               body,
               route.defaultStatus,
               jwtClaims,
+              clientIp,
             );
             pooledCtx = ctx;
           }
@@ -2013,14 +2596,20 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
             body,
             route.defaultStatus,
             jwtClaims,
+            clientIp,
           );
         }
         try {
-          const result = hasMiddleware
-            ? runWithMiddleware(ctx, route.handler)
+          const result = hasRouteMw
+            ? runWithMiddleware(routeMws, ctx, route.handler)
             : route.handler(ctx);
 
-          if (typeof FormData !== 'undefined' && result instanceof FormData) {
+          if (ctx._streamProducer !== null && !isThenable(result)) {
+            if (ctx === pooledCtx) pooledCtx = null;
+            resMeta[i * RES_META_STRIDE] = 0;
+            const streamCtx = ctx;
+            queueMicrotask(() => startNativeStream(reqId, streamCtx));
+          } else if (typeof FormData !== 'undefined' && result instanceof FormData) {
             if (ctx === pooledCtx) pooledCtx = null;
             resMeta[i * RES_META_STRIDE] = 0;
             serializeMultipartFormData(result).then(
@@ -2071,10 +2660,10 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       }
     };
 
-    const tlsOpts = listenOpts?.tls ?? this.options.tls;
-    const http2Opt = listenOpts?.http2 ?? this.options.http2;
-    const http3Opt = listenOpts?.http3 ?? this.options.http3 ?? false;
-    const altSvcMaxAge = listenOpts?.altSvcMaxAge ?? this.options.altSvcMaxAge;
+    const tlsOpts = listenOpts?.tls ?? this.serverOptions.tls;
+    const http2Opt = listenOpts?.http2 ?? this.serverOptions.http2;
+    const http3Opt = listenOpts?.http3 ?? this.serverOptions.http3 ?? false;
+    const altSvcMaxAge = listenOpts?.altSvcMaxAge ?? this.serverOptions.altSvcMaxAge;
 
     let protocolConfigJson: string | null = null;
     if (tlsOpts || http2Opt !== undefined || http3Opt) {
@@ -2193,15 +2782,403 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
     }
     this.listening = false;
   }
+
+  /**
+   * Executes an in-memory HTTP request directly against this app without binding a TCP/UDP port.
+   * Ideal for fast unit/integration tests (`const res = await app.request('/users/42')`).
+   */
+  async request(
+    input: string | URL | Request,
+    init?: RequestInit & { remoteAddress?: string },
+  ): Promise<Response> {
+    // Compile pending WASM middlewares once if needed
+    if (this.pendingWasmMiddlewares.length > 0) {
+      for (const entry of this.pendingWasmMiddlewares) {
+        const mw = await createWasmMiddleware(entry.source, entry.handlerOrOptions);
+        this.middlewareEntries.push({ prefix: entry.prefix, mw });
+      }
+      this.pendingWasmMiddlewares.length = 0;
+    }
+
+    const req =
+      input instanceof Request
+        ? input
+        : new Request(
+            typeof input === 'string' && input.startsWith('/')
+              ? `http://localhost${input}`
+              : input instanceof URL
+                ? input.toString()
+                : input,
+            init,
+          );
+
+    const url = new URL(req.url);
+    const method = (req.method.toUpperCase() || 'GET') as HttpMethod;
+    const path = url.pathname;
+    const queryStr = url.search.length > 1 ? url.search.slice(1) : '';
+    const query: Record<string, string | undefined> = queryStr
+      ? parseQueryString(queryStr)
+      : {};
+    const headers: Record<string, string | undefined> = {};
+    req.headers.forEach((v, k) => {
+      headers[k.toLowerCase()] = v;
+    });
+    const rawIp = init?.remoteAddress ?? '127.0.0.1';
+    const clientIp = resolveClientIp(rawIp, headers, this.serverOptions.trustProxy);
+
+    // Find best matching route (static > dynamic > wildcard, matching Rust radix priority)
+    let matchedRoute: InternalRoute | null = null;
+    let matchedParams: Record<string, string | undefined> = {};
+    let bestPriority = -1;
+
+    for (const r of this.routes) {
+      if (r.method !== method) continue;
+      const matcher = compileInMemoryMatcher(r.pattern);
+      const m = matcher.regex.exec(path);
+      if (m && matcher.priority > bestPriority) {
+        bestPriority = matcher.priority;
+        matchedRoute = r;
+        const p: Record<string, string | undefined> = {};
+        for (let idx = 0; idx < matcher.paramNames.length; idx++) {
+          p[matcher.paramNames[idx]!] = m[idx + 1];
+        }
+        matchedParams = p;
+        if (bestPriority === 100) break;
+      }
+    }
+
+    // Try static mounts if no API route matched
+    if (!matchedRoute && this.staticMounts.length > 0) {
+      const staticRes = tryServeStaticInMemory(this.staticMounts, method, path, headers);
+      if (staticRes) return staticRes;
+    }
+
+    const buildWebResponse = (
+      status: number,
+      ct: number,
+      body: string | Uint8Array,
+      extraHeadersRaw: string,
+    ): Response => {
+      const resHeaders = new Headers();
+      if (ct === CT_TEXT) resHeaders.set('content-type', 'text/plain; charset=utf-8');
+      else if (ct === CT_JSON) resHeaders.set('content-type', 'application/json; charset=utf-8');
+      else if (ct === CT_OCTET) resHeaders.set('content-type', 'application/octet-stream');
+      if (extraHeadersRaw) {
+        for (const line of extraHeadersRaw.split('\r\n')) {
+          if (!line) continue;
+          const col = line.indexOf(':');
+          if (col > 0) {
+            resHeaders.append(line.slice(0, col).trim(), line.slice(col + 1).trim());
+          }
+        }
+      }
+      if (status === 204 || status === 304 || method === 'HEAD') {
+        return new Response(null, { status, headers: resHeaders });
+      }
+      const respBody: BodyInit =
+        typeof body === 'string'
+          ? body
+          : new Uint8Array(body.buffer as ArrayBuffer, body.byteOffset, body.byteLength);
+      return new Response(respBody, { status, headers: resHeaders });
+    };
+
+    const serializeToResponse = async (
+      result: unknown,
+      ctx: RppContext,
+      stringify: ((v: any) => string) | null,
+      defaultStatus: number,
+    ): Promise<Response> => {
+      if (ctx._streamProducer !== null) {
+        const producer = ctx._streamProducer;
+        const resHeaders = new Headers();
+        const ct = ctx._hasCustomContentType ? CT_NONE : ctx._ct;
+        if (ct === CT_TEXT) resHeaders.set('content-type', 'text/plain; charset=utf-8');
+        else if (ct === CT_JSON) resHeaders.set('content-type', 'application/json; charset=utf-8');
+        else if (ct === CT_OCTET) resHeaders.set('content-type', 'application/octet-stream');
+        if (ctx._extraHeaders) {
+          for (const line of ctx._extraHeaders.split('\r\n')) {
+            if (!line) continue;
+            const col = line.indexOf(':');
+            if (col > 0) resHeaders.append(line.slice(0, col).trim(), line.slice(col + 1).trim());
+          }
+        }
+        const encoder = new TextEncoder();
+        const readable = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let closed = false;
+            const abortCbs: Array<() => void> = [];
+            const close = () => {
+              if (closed) return;
+              closed = true;
+              try {
+                controller.close();
+              } catch {}
+              for (const cb of abortCbs) {
+                try {
+                  cb();
+                } catch {}
+              }
+            };
+            const writer: StreamWriter = {
+              write(chunk: string | Uint8Array): boolean {
+                if (closed) return false;
+                try {
+                  controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk);
+                  return true;
+                } catch {
+                  close();
+                  return false;
+                }
+              },
+              writeln(line: string): boolean {
+                return this.write(`${line}\n`);
+              },
+              close,
+              get closed() {
+                return closed;
+              },
+              onAbort(cb: () => void) {
+                if (closed) cb();
+                else abortCbs.push(cb);
+              },
+            };
+            Promise.resolve(producer(writer)).then(close, close);
+          },
+        });
+        return new Response(readable, { status: ctx._status, headers: resHeaders });
+      }
+      if (typeof FormData !== 'undefined' && result instanceof FormData) {
+        const { body: mpBody, contentType } = await serializeMultipartFormData(result);
+        if (!ctx._hasCustomContentType) ctx.header('content-type', contentType);
+        return buildWebResponse(ctx._status, CT_NONE, mpBody, ctx._extraHeaders);
+      }
+      if (typeof result === 'string') {
+        return buildWebResponse(
+          ctx._status,
+          ctx._hasCustomContentType ? CT_NONE : CT_TEXT,
+          result,
+          ctx._extraHeaders,
+        );
+      }
+      if (result instanceof Uint8Array) {
+        return buildWebResponse(
+          ctx._status,
+          ctx._hasCustomContentType ? CT_NONE : CT_OCTET,
+          result,
+          ctx._extraHeaders,
+        );
+      }
+      if (isTypedResponse(result)) {
+        const hasCustomCt = result instanceof RppContext && result._hasCustomContentType;
+        if (result._ct === CT_JSON && result._body === null) {
+          const s = stringify ? stringify(result._jsonData) : JSON.stringify(result._jsonData);
+          return buildWebResponse(
+            result._status,
+            hasCustomCt ? CT_NONE : CT_JSON,
+            s ?? 'null',
+            result._extraHeaders,
+          );
+        }
+        return buildWebResponse(
+          result._status,
+          hasCustomCt ? CT_NONE : result._ct,
+          result._body ?? '',
+          result._extraHeaders,
+        );
+      }
+      if (result === undefined && ctx._responded) {
+        if (ctx._ct === CT_JSON && ctx._body === null) {
+          const s = stringify ? stringify(ctx._jsonData) : JSON.stringify(ctx._jsonData);
+          return buildWebResponse(
+            ctx._status,
+            ctx._hasCustomContentType ? CT_NONE : CT_JSON,
+            s ?? 'null',
+            ctx._extraHeaders,
+          );
+        }
+        return buildWebResponse(
+          ctx._status,
+          ctx._hasCustomContentType ? CT_NONE : ctx._ct,
+          ctx._body ?? '',
+          ctx._extraHeaders,
+        );
+      }
+      const s = stringify ? stringify(result) : JSON.stringify(result);
+      return buildWebResponse(
+        ctx._status ?? defaultStatus,
+        ctx._hasCustomContentType ? CT_NONE : CT_JSON,
+        s ?? 'null',
+        ctx._extraHeaders,
+      );
+    };
+
+    const runMwChain = async (
+      mws: readonly Middleware<any>[],
+      ctx: RppContext,
+      finalFn: (c: RppContext) => unknown,
+    ): Promise<unknown> => {
+      let idx = -1;
+      const dispatch = async (i: number): Promise<unknown> => {
+        if (i <= idx) throw new Error('next() called multiple times');
+        idx = i;
+        if (i === mws.length) return finalFn(ctx);
+        return mws[i]!(ctx, () => dispatch(i + 1) as any);
+      };
+      return dispatch(0);
+    };
+
+    const handleErr = async (err: unknown, ctx: RppContext): Promise<Response> => {
+      if (err instanceof SchemaError) {
+        return buildWebResponse(400, CT_JSON, formatIssuesJson(err.issues), '');
+      }
+      if (this.errorHandler) {
+        const res = await this.errorHandler(err, ctx);
+        return serializeToResponse(res, ctx, null, 500);
+      }
+      if (err instanceof HttpError) {
+        const b =
+          err.details !== undefined
+            ? JSON.stringify({ error: err.message, details: err.details })
+            : JSON.stringify({ error: err.message });
+        return buildWebResponse(err.status, CT_JSON, b, ctx._extraHeaders);
+      }
+      return buildWebResponse(500, CT_JSON, '{"error":"Internal Server Error"}', '');
+    };
+
+    if (!matchedRoute) {
+      const ctx = new RppContext(method, path, {}, query, headers, undefined, 404, undefined, clientIp);
+      const mws = this.middlewareEntries
+        .filter((e) => matchesMiddlewareScope(e.prefix, path))
+        .map((e) => e.mw);
+      try {
+        const nf = this.notFoundHandler
+          ? (c: RppContext) => this.notFoundHandler!(c)
+          : (c: RppContext) => c.json({ error: 'Not Found' }, 404);
+        const res = mws.length > 0 ? await runMwChain(mws, ctx, nf) : await nf(ctx);
+        return serializeToResponse(res, ctx, null, 404);
+      } catch (err) {
+        return handleErr(err, ctx);
+      }
+    }
+
+    // Parse body if present
+    let body: any = undefined;
+    if (method !== 'GET' && method !== 'HEAD') {
+      const ab = await req.arrayBuffer();
+      const rawBuf = Buffer.from(ab);
+      const ctHeader = (headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+      if (rawBuf.length > 0) {
+        if (matchedRoute.rawBody) {
+          body = ctHeader.startsWith('application/octet-stream') ? rawBuf : rawBuf.toString('utf8');
+        } else if (ctHeader === 'application/toml' || ctHeader === 'text/toml') {
+          body = parseToml(rawBuf.toString('utf8'));
+        } else if (ctHeader === 'application/x-www-form-urlencoded') {
+          body = parseQueryString(rawBuf.toString('utf8'));
+        } else if (ctHeader === 'multipart/form-data') {
+          body = parseMultipartFormData(rawBuf, headers['content-type'] ?? '');
+        } else if (ctHeader === 'application/octet-stream' || matchedRoute.expectsBinaryBody) {
+          body = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+        } else if (ctHeader.startsWith('text/')) {
+          body = rawBuf.toString('utf8');
+        } else {
+          const txt = rawBuf.toString('utf8');
+          try {
+            body = JSON.parse(txt);
+          } catch (err) {
+            if (matchedRoute.bodyValidator) {
+              return buildWebResponse(
+                400,
+                CT_JSON,
+                formatIssuesJson([
+                  {
+                    message:
+                      err instanceof Error ? `Invalid JSON: ${err.message}` : 'Invalid JSON',
+                  },
+                ]),
+                '',
+              );
+            }
+            body = txt;
+          }
+        }
+      } else if (matchedRoute.expectsBinaryBody) {
+        body = new Uint8Array(0);
+      }
+    }
+
+    // Validate schemas
+    let paramsVal: any = matchedParams;
+    let queryVal: any = query;
+    let headersVal: any = headers;
+    let bodyVal: any = body;
+    const validateOne = async (
+      v: CompiledValidatorFn | null,
+      val: unknown,
+    ): Promise<{ ok: true; value: unknown } | { ok: false; issues: ReadonlyArray<StandardSchemaV1.Issue> }> => {
+      if (!v) return { ok: true, value: val };
+      const r = await v.standardValidate(val);
+      if (r.issues) return { ok: false, issues: r.issues };
+      return { ok: true, value: r.value };
+    };
+    if (matchedRoute.hasSchemas) {
+      for (const [v, raw, assign] of [
+        [matchedRoute.paramsValidator, paramsVal, (x: any) => (paramsVal = x)],
+        [matchedRoute.queryValidator, queryVal, (x: any) => (queryVal = x)],
+        [matchedRoute.headersValidator, headersVal, (x: any) => (headersVal = x)],
+        [matchedRoute.bodyValidator, bodyVal, (x: any) => (bodyVal = x)],
+      ] as const) {
+        const res = await validateOne(v, raw);
+        if (!res.ok) {
+          return buildWebResponse(400, CT_JSON, formatIssuesJson(res.issues), '');
+        }
+        assign(res.value);
+      }
+    }
+
+    const ctx = new RppContext(
+      method,
+      path,
+      paramsVal,
+      queryVal,
+      headersVal,
+      bodyVal,
+      matchedRoute.defaultStatus,
+      undefined,
+      clientIp,
+    );
+    const mws: Middleware<any>[] = [];
+    for (const entry of this.middlewareEntries) {
+      if (matchesMiddlewareScope(entry.prefix, matchedRoute.pattern)) {
+        mws.push(entry.mw);
+      }
+    }
+    for (const rmw of matchedRoute.routeMiddlewares) {
+      mws.push(rmw);
+    }
+
+    try {
+      const res =
+        mws.length > 0
+          ? await runMwChain(mws, ctx, matchedRoute.handler)
+          : await matchedRoute.handler(ctx);
+      return serializeToResponse(res, ctx, matchedRoute.stringify, matchedRoute.defaultStatus);
+    } catch (err) {
+      return handleErr(err, ctx);
+    }
+  }
 }
 
 export interface RppFactory {
-  (options?: ServerOptions): Rpp;
+  <TVariables extends Record<string, any> = Record<string, any>>(
+    options?: ServerOptions,
+  ): Rpp<{}, TVariables, ''>;
   readonly cluster: typeof serveCluster;
 }
 
-export function createServer(options?: ServerOptions): Rpp {
-  return new Rpp(options);
+export function createServer<TVariables extends Record<string, any> = Record<string, any>>(
+  options?: ServerOptions,
+): Rpp<{}, TVariables, ''> {
+  return new Rpp<{}, TVariables, ''>(options);
 }
 
 export const rpp: RppFactory = Object.assign(createServer, {

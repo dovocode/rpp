@@ -273,34 +273,107 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 // ============================================================================
-// Native Compression (gzip / deflate) Middleware
+// Native Compression (br / zstd / gzip / deflate) Middleware
 // ============================================================================
 
 pub const ENC_NONE: u8 = 0;
 pub const ENC_GZIP: u8 = 1;
 pub const ENC_DEFLATE: u8 = 2;
+pub const ENC_BR: u8 = 3;
+pub const ENC_ZSTD: u8 = 4;
+
+#[inline]
+pub fn encoding_header_value(enc: u8) -> Option<&'static str> {
+    match enc {
+        ENC_BR => Some("br"),
+        ENC_ZSTD => Some("zstd"),
+        ENC_GZIP => Some("gzip"),
+        ENC_DEFLATE => Some("deflate"),
+        _ => None,
+    }
+}
 
 pub struct CompressionMiddleware {
     pub threshold: usize,
     pub level: u32,
+    pub order: Vec<u8>,
 }
 
 impl CompressionMiddleware {
-    pub fn new(threshold: usize, level: u32) -> Self {
+    pub fn new(threshold: usize, level: u32, encodings: Option<&[String]>) -> Self {
+        let mut order = Vec::with_capacity(4);
+        if let Some(list) = encodings {
+            for name in list {
+                let code = match name.trim().to_ascii_lowercase().as_str() {
+                    "br" | "brotli" => ENC_BR,
+                    "zstd" | "zst" => ENC_ZSTD,
+                    "gzip" => ENC_GZIP,
+                    "deflate" => ENC_DEFLATE,
+                    _ => ENC_NONE,
+                };
+                if code != ENC_NONE && !order.contains(&code) {
+                    order.push(code);
+                }
+            }
+        }
+        if order.is_empty() {
+            order.extend_from_slice(&[ENC_BR, ENC_ZSTD, ENC_GZIP, ENC_DEFLATE]);
+        }
         Self {
             threshold,
             level: level.clamp(1, 9),
+            order,
         }
     }
 
     #[inline]
-    pub fn negotiate(accept_encoding: &[u8]) -> u8 {
-        if let Ok(s) = std::str::from_utf8(accept_encoding) {
-            if s.contains("gzip") {
-                return ENC_GZIP;
+    pub fn negotiate(&self, accept_encoding: &[u8]) -> u8 {
+        let Ok(s) = std::str::from_utf8(accept_encoding) else {
+            return ENC_NONE;
+        };
+        let mut allows_br = false;
+        let mut allows_zstd = false;
+        let mut allows_gzip = false;
+        let mut allows_deflate = false;
+
+        for part in s.split(',') {
+            let mut segs = part.split(';');
+            let token = segs.next().unwrap_or("").trim();
+            if token.is_empty() {
+                continue;
             }
-            if s.contains("deflate") {
-                return ENC_DEFLATE;
+            let mut rejected = false;
+            for param in segs {
+                let p = param.trim();
+                if let Some(qval) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                    if let Ok(q) = qval.trim().parse::<f32>() {
+                        if q <= 0.0 {
+                            rejected = true;
+                        }
+                    }
+                }
+            }
+            if rejected {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("br") {
+                allows_br = true;
+            } else if token.eq_ignore_ascii_case("zstd") {
+                allows_zstd = true;
+            } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+                allows_gzip = true;
+            } else if token.eq_ignore_ascii_case("deflate") {
+                allows_deflate = true;
+            }
+        }
+
+        for &enc in &self.order {
+            match enc {
+                ENC_BR if allows_br => return ENC_BR,
+                ENC_ZSTD if allows_zstd => return ENC_ZSTD,
+                ENC_GZIP if allows_gzip => return ENC_GZIP,
+                ENC_DEFLATE if allows_deflate => return ENC_DEFLATE,
+                _ => {}
             }
         }
         ENC_NONE
@@ -311,13 +384,30 @@ impl CompressionMiddleware {
             return None;
         }
         match encoding {
+            ENC_BR => {
+                let mut out = Vec::with_capacity(input.len() / 2);
+                let quality = self.level.clamp(1, 11);
+                {
+                    let mut enc = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
+                    enc.write_all(input).ok()?;
+                }
+                Some(out)
+            }
+            ENC_ZSTD => {
+                let zlvl = self.level.clamp(1, 19) as i32;
+                zstd::bulk::compress(input, zlvl).ok()
+            }
             ENC_GZIP => {
-                let mut enc = GzEncoder::new(Vec::with_capacity(input.len() / 2), Compression::new(self.level));
+                let mut enc =
+                    GzEncoder::new(Vec::with_capacity(input.len() / 2), Compression::new(self.level));
                 enc.write_all(input).ok()?;
                 enc.finish().ok()
             }
             ENC_DEFLATE => {
-                let mut enc = DeflateEncoder::new(Vec::with_capacity(input.len() / 2), Compression::new(self.level));
+                let mut enc = DeflateEncoder::new(
+                    Vec::with_capacity(input.len() / 2),
+                    Compression::new(self.level),
+                );
                 enc.write_all(input).ok()?;
                 enc.finish().ok()
             }
@@ -529,6 +619,7 @@ pub struct NativeMiddlewareStack {
     pub compression: Option<CompressionMiddleware>,
     pub request_id: Option<RequestIdMiddleware>,
     pub jwt_auth: Option<JwtAuthMiddleware>,
+    pub static_files: crate::static_files::StaticFileServer,
 }
 
 impl NativeMiddlewareStack {

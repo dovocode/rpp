@@ -4,7 +4,8 @@ Type-safe HTTP server for Node.js, Bun, and Deno powered by a Rust native HTTP/1
 
 ## Features
 
-- **Rust native HTTP/1.1, HTTP/2 & HTTP/3 engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + zero-spawn batched `h2` + native RFC 9114/9204 HTTP/3 directly over `quinn` with `SO_REUSEPORT` UDP scaling), zero-copy `httparse` parsing, batched HTTP/1.1 pipelining (`enqueue_many`), dual `matchit` radix-tree + zero-alloc constrained router with 96-byte inline stack-packed parameters, thread-local RFC 7231 `Date` headers, TLS ALPN (`h2` + `http/1.1`), cleartext `h2c`, QUIC UDP HTTP/3 (`h3` + `Alt-Svc`), keep-alive, and chunked transfer encoding.
+- **Rust native HTTP/1.1, HTTP/2, HTTP/3 & WebSocket engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + zero-spawn batched `h2` + native RFC 9114/9204 HTTP/3 directly over `quinn` with `SO_REUSEPORT` UDP scaling + RFC 6455 WebSockets with Rust pub/sub), zero-copy `httparse` parsing, batched HTTP/1.1 pipelining (`enqueue_many`), Rust-native static file serving (`ETag`/`304`/`Range 206`/`.br`/`.zst`/`.gz`), Brotli/Zstd/Gzip/Deflate compression, native streaming & SSE across H1/H2/H3, and dual `matchit` radix-tree + zero-alloc constrained routing.
+- **Typed app composition, OpenAPI 3.1 & zero-port testing**: Sub-routers (`route`, `basePath`, `group`), path-scoped and per-route middleware (zero overhead on unrelated routes), typed `c.set`/`c.get`/`c.var` context variables, client IP resolution (`c.ip` + `trustProxy`), automatic OpenAPI 3.1 spec + interactive docs (`app.openapi`, `app.docs`), and Fetch-compatible in-memory testing (`app.request`).
 - **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are swapped in O(1) into pinned shared memory buffers and dispatched into V8 in a single lock-free N-API call per batch, with 96-byte inline zero-alloc responses, pooled synchronous contexts, JIT fixed-shape param factories, and full async `Promise` support.
 - **Standard Schema v1 (`@standard-schema/spec`)**: Pass `rpp/schema`, Zod, Valibot, ArkType, or any Standard Schema v1 validator (sync or async) for `params`, `query`, `headers`, `body`, and `response`.
 - **Benchmaxxed schema library (`rpp/schema`)**: Zod-like immutable API (`s.object`, `s.string`, `s.number`, `s.enum`, `s.array`, `s.tuple`, `s.record`, `s.union`, `s.discriminatedUnion`, `s.coerce.*`, `.optional()`, `.nullable()`, `.default()`, `.transform()`, `.refine()`) that JIT-compiles validators, error collectors, and fast JSON serializers (`stringify`) AND exports a declarative IR for native Rust body pre-validation.
@@ -179,7 +180,8 @@ const app = rpp()
   .helmet()
   .requestId('x-request-id')
   .rateLimit({ max: 100, windowMs: 60_000 })
-  .compress({ threshold: 1024, level: 4 })
+  .compress({ threshold: 1024, level: 4 }) // negotiates br, zstd, gzip, deflate in Rust
+  .static('/public', './public', { maxAge: 3600, immutable: true, precompressed: true })
   .jwt({ secret: process.env.JWT_SECRET!, cookie: 'session', exclude: ['/login', '/health'] })
   .useWasm('./firewall.wasm')
   .get('/me', (c) => ({ user: c.jwt, theme: c.cookie('theme') }))
@@ -189,6 +191,84 @@ const app = rpp()
       .setCookie('session', token, { httpOnly: true, secure: true, sameSite: 'Lax', maxAge: 3600 })
       .json({ token });
   });
+```
+
+### Sub-Routers, Scoped Middleware & Typed Context Variables
+
+```ts
+type Vars = { userId: string; role: string };
+
+const app = rpp<Vars>({ trustProxy: true })
+  .use('/admin/*', async (c, next) => {
+    c.set('userId', c.reqHeader('x-user') ?? 'anon');
+    c.set('role', 'admin');
+    return next();
+  })
+  .get('/public', () => 'zero middleware overhead')
+  .group('/admin', (admin) =>
+    admin.get('/whoami', (c) => ({ userId: c.var.userId, role: c.get('role'), ip: c.ip })),
+  );
+
+// Or prefix a standalone router with basePath() and mount with route():
+const api = rpp().basePath('/api/v1').get('/health', () => ({ ok: true }));
+```
+
+### Streaming, SSE & Native Rust WebSockets
+
+```ts
+const app = rpp()
+  // Native chunked / H2 / H3 streaming
+  .get('/stream', (c) =>
+    c.stream(async (w) => {
+      w.writeln('chunk-1');
+      w.writeln('chunk-2');
+    }),
+  )
+  // Native Server-Sent Events across HTTP/1.1, HTTP/2, and HTTP/3
+  .get('/events', (c) =>
+    c.sse(async (sse) => {
+      sse.send({ id: '1', event: 'token', data: { text: 'Hello' } });
+    }),
+  )
+  // Native RFC 6455 WebSockets with typed params and Rust pub/sub topics
+  .ws('/chat/:room', {
+    open(ws) {
+      ws.subscribe(ws.params.room);
+      ws.send(`Joined ${ws.params.room}`);
+    },
+    message(ws, data) {
+      ws.publish(ws.params.room, data);
+    },
+  });
+
+// Broadcast from anywhere in your server directly in Rust:
+app.publish('general', 'Server maintenance in 5 minutes');
+```
+
+### OpenAPI 3.1 Docs & In-Memory Testing (`app.request`)
+
+```ts
+const app = rpp()
+  .post(
+    '/users',
+    {
+      summary: 'Create a user',
+      tags: ['users'],
+      status: 201,
+      body: s.object({ name: s.string().min(2), email: s.email() }),
+      response: s.object({ id: s.int(), name: s.string(), email: s.email() }),
+    },
+    (c) => ({ id: 1, ...c.body }),
+  )
+  .docs('/docs', { title: 'My API', version: '1.0.0' }); // serves /openapi.json + /docs UI
+
+// Test routes in memory without binding a port:
+const res = await app.request('/users', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ name: 'Ada', email: 'ada@example.com' }),
+});
+const created = await res.json(); // { id: 1, name: 'Ada', email: 'ada@example.com' }
 ```
 
 ### NestJS Adapter (`@dovocode/rpp/nestjs`)

@@ -15,16 +15,15 @@
 
 use crate::http::{
     classify_content_type, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
-    ResponseSink, ServerConfig, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_OCTET, CT_TEXT,
-    CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
+    ResponseSink, ServerConfig, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_NONE, CT_OCTET,
+    CT_TEXT, CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
 };
 use crate::middleware::{
-    CompressionMiddleware, NativeMiddlewareStack, RateLimitDecision, ENC_DEFLATE, ENC_GZIP,
-    ENC_NONE,
+    encoding_header_value, NativeMiddlewareStack, RateLimitDecision, ENC_NONE,
 };
 use crate::router::{
-    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_PATH,
-    FLAG_NEEDS_QUERY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
+    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_IP,
+    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
 };
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{oneshot, watch};
@@ -669,17 +668,20 @@ fn encode_h3_response_frame(
     let mut compressed: Option<Vec<u8>> = None;
     let mut enc_val: Option<&'static str> = None;
 
-    if body_allowed && resp.content_type != CT_OCTET && accept_enc != ENC_NONE {
+    let extra_has_encoding = !resp.extra_headers.is_empty()
+        && resp
+            .extra_headers
+            .windows(17)
+            .any(|w| w.eq_ignore_ascii_case(b"content-encoding:"));
+
+    if body_allowed && resp.content_type != CT_OCTET && accept_enc != ENC_NONE && !extra_has_encoding
+    {
         if let Some(mws) = middlewares {
             if let Some(ref comp) = mws.compression {
                 if let Some(encoded) = comp.compress(accept_enc, raw_body) {
                     if encoded.len() < raw_body.len() {
                         compressed = Some(encoded);
-                        enc_val = match accept_enc {
-                            ENC_GZIP => Some("gzip"),
-                            ENC_DEFLATE => Some("deflate"),
-                            _ => None,
-                        };
+                        enc_val = encoding_header_value(accept_enc);
                     }
                 }
             }
@@ -718,15 +720,21 @@ fn encode_h3_response_frame(
     }
 
     if let Some(enc) = enc_val {
-        if enc == "gzip" {
-            wire.push(0xeb); // Static index 43: content-encoding: gzip
-        } else {
-            encode_qpack_literal_header(b"content-encoding", enc.as_bytes(), &mut wire);
+        match enc {
+            "br" => wire.push(0xea),   // Static index 42: content-encoding: br
+            "gzip" => wire.push(0xeb), // Static index 43: content-encoding: gzip
+            other => encode_qpack_literal_header(b"content-encoding", other.as_bytes(), &mut wire),
         }
         wire.push(0xfb); // Static index 59: vary: accept-encoding
     }
 
-    if resp.status != 204 && resp.status != 304 {
+    let extra_has_cl = !resp.extra_headers.is_empty()
+        && resp
+            .extra_headers
+            .windows(15)
+            .any(|w| w.eq_ignore_ascii_case(b"content-length:"));
+
+    if resp.status != 204 && resp.status != 304 && !extra_has_cl {
         if final_body.is_empty() {
             wire.push(0xc4); // Static index 4: content-length: 0
         } else {
@@ -916,7 +924,8 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
 
     // Step 2: Decode QPACK HEADERS frame
     let has_native_mw = !ctx.middlewares.is_empty();
-    let collect_all_headers = has_native_mw || ctx.router.has_global_middleware;
+    let has_static = !ctx.middlewares.static_files.is_empty();
+    let collect_all_headers = has_native_mw || has_static || ctx.router.has_global_middleware;
     let mut scratch = Vec::new();
     let hdr_slice: &[u8] = match heap_buf.as_deref() {
         Some(v) => &v[hdr_start..hdr_end],
@@ -1027,9 +1036,9 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         } else {
             None
         };
-        if ctx.middlewares.compression.is_some() {
+        if let Some(ref comp) = ctx.middlewares.compression {
             accept_enc = find_header(&parsed.headers, &scratch, b"accept-encoding")
-                .map(CompressionMiddleware::negotiate)
+                .map(|v| comp.negotiate(v))
                 .unwrap_or(ENC_NONE);
         }
         let req_id_header = ctx.middlewares.request_id.as_ref().and_then(|r| {
@@ -1050,9 +1059,10 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
                     }
                     let resp = HttpResponse {
                         status: 204,
-                        content_type: 4,
+                        content_type: CT_NONE,
                         body: SmallBytes::Empty,
                         extra_headers: extra,
+                        stream_rx: None,
                     };
                     let (wire, off) = encode_h3_response_frame(
                         &resp,
@@ -1127,6 +1137,33 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
 
     // Step 4: Radix-tree route lookup
     let matched = ctx.router.lookup(method_idx, path_str);
+
+    // Native Rust static file serving on HTTP/3 (zero JS/V8 wakeup!)
+    if matched.is_none() && has_static {
+        let inm = find_header(&parsed.headers, &scratch, b"if-none-match");
+        let ims = find_header(&parsed.headers, &scratch, b"if-modified-since");
+        let rng = find_header(&parsed.headers, &scratch, b"range");
+        let ae = find_header(&parsed.headers, &scratch, b"accept-encoding");
+        if let Some(static_resp) = ctx
+            .middlewares
+            .static_files
+            .try_serve(method_idx, path_str, inm, ims, rng, ae)
+        {
+            let (wire, off) = encode_h3_response_frame(
+                &static_resp,
+                &ctx.date_cache,
+                is_head,
+                if has_native_mw { Some(&ctx.middlewares) } else { None },
+                origin_owned.as_deref(),
+                rate_decision.as_ref(),
+                req_id_owned.as_deref(),
+                accept_enc,
+            );
+            write_h3_and_finish(&mut send, &wire[off..]).await;
+            return;
+        }
+    }
+
     let (route_id, flags, params, body_validator) = match matched {
         None if !ctx.router.has_custom_not_found && !ctx.router.has_global_middleware => {
             let (wire, off) = encode_h3_response_frame(
@@ -1316,6 +1353,12 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         }
     }
 
+    let owned_peer_ip = if (flags & FLAG_NEEDS_IP) != 0 {
+        Some(ctx.peer_ip.as_bytes().to_vec())
+    } else {
+        None
+    };
+
     // Step 7: Dispatch to JS batch bridge
     let (resp_tx, resp_rx) = oneshot::channel();
     let pending = PendingRequest {
@@ -1329,14 +1372,59 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         headers: packed_headers,
         body: body_bytes,
         jwt_payload,
+        peer_ip: owned_peer_ip,
         resp_tx: ResponseSink::Oneshot(resp_tx),
     };
     ctx.dispatcher.enqueue(pending);
 
-    let response = match resp_rx.await {
+    let mut response = match resp_rx.await {
         Ok(r) => r,
         Err(_) => HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}"),
     };
+
+    if let Some(mut stream_rx) = response.stream_rx.take() {
+        // Streaming HTTP/3 response: send HEADERS frame (no content-length), then DATA frame per chunk!
+        let mut head_resp = HttpResponse {
+            status: response.status,
+            content_type: response.content_type,
+            body: SmallBytes::Empty,
+            extra_headers: response.extra_headers,
+            stream_rx: None,
+        };
+        // Temporarily mark status 204-style? Better: encode stream HEADERS cleanly without content-length
+        let (wire, off) = encode_h3_stream_headers_frame(
+            &head_resp,
+            &ctx.date_cache,
+            if has_native_mw { Some(&ctx.middlewares) } else { None },
+            origin_owned.as_deref(),
+            rate_decision.as_ref(),
+            req_id_owned.as_deref(),
+        );
+        head_resp.extra_headers.clear();
+        if send.write_all(&wire[off..]).await.is_err() {
+            return;
+        }
+        if !is_head && head_resp.status != 204 && head_resp.status != 304 {
+            let mut frame_buf = Vec::with_capacity(1024);
+            while let Some(maybe_chunk) = stream_rx.recv().await {
+                let Some(chunk) = maybe_chunk else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+                frame_buf.clear();
+                frame_buf.push(0x00); // DATA frame
+                encode_quic_varint(chunk.len() as u64, &mut frame_buf);
+                frame_buf.extend_from_slice(&chunk);
+                if send.write_all(&frame_buf).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let _ = send.finish();
+        return;
+    }
 
     // Step 8: Single-write HTTP/3 response (HEADERS + DATA + FIN in ONE QUIC stream write!)
     let (wire, off) = encode_h3_response_frame(
@@ -1350,6 +1438,75 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         accept_enc,
     );
     write_h3_and_finish(&mut send, &wire[off..]).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_h3_stream_headers_frame(
+    resp: &HttpResponse,
+    date_cache: &DateCache,
+    middlewares: Option<&NativeMiddlewareStack>,
+    origin: Option<&[u8]>,
+    rate_decision: Option<&RateLimitDecision>,
+    req_id_header: Option<&[u8]>,
+) -> (Vec<u8>, usize) {
+    const PREFIX_SLACK: usize = 9;
+    let mut wire = Vec::with_capacity(256);
+    wire.resize(PREFIX_SLACK, 0);
+    wire.push(0x00);
+    wire.push(0x00);
+    encode_qpack_status(resp.status, &mut wire);
+    match resp.content_type {
+        CT_TEXT => wire.extend_from_slice(QPACK_CT_TEXT),
+        CT_JSON => wire.extend_from_slice(QPACK_CT_JSON),
+        CT_HTML => wire.extend_from_slice(QPACK_CT_HTML),
+        CT_OCTET => wire.extend_from_slice(QPACK_CT_OCTET),
+        CT_TOML => wire.extend_from_slice(QPACK_CT_TOML),
+        CT_FORM_URLENC => wire.extend_from_slice(QPACK_CT_FORM),
+        _ => {}
+    }
+    let date_bytes = date_cache.current_date_bytes();
+    wire.push(0x56);
+    wire.push(29);
+    wire.extend_from_slice(&date_bytes);
+    if let Some(mws) = middlewares {
+        let mut mw_buf = Vec::with_capacity(256);
+        if let Some(ref cors) = mws.cors {
+            cors.write_response_headers(origin, &mut mw_buf);
+        }
+        if let Some(ref sec) = mws.security_headers {
+            sec.write_headers(&mut mw_buf);
+        }
+        if let (Some(ref rl), Some(dec)) = (&mws.rate_limiter, rate_decision) {
+            rl.write_headers(dec, &mut mw_buf);
+        }
+        if let Some(ref rid) = mws.request_id {
+            rid.write_header(req_id_header, &mut mw_buf);
+        }
+        encode_raw_header_lines_qpack(&mw_buf, &mut wire);
+    }
+    if !resp.extra_headers.is_empty() {
+        encode_raw_header_lines_qpack(&resp.extra_headers, &mut wire);
+    }
+    let hdr_len = (wire.len() - PREFIX_SLACK) as u64;
+    let mut frame_hdr = [0u8; 9];
+    frame_hdr[0] = 0x01;
+    let fh_len = if hdr_len < 64 {
+        frame_hdr[1] = hdr_len as u8;
+        2
+    } else if hdr_len < 16384 {
+        frame_hdr[1] = ((hdr_len >> 8) as u8) | 0x40;
+        frame_hdr[2] = (hdr_len & 0xff) as u8;
+        3
+    } else {
+        frame_hdr[1] = ((hdr_len >> 24) as u8) | 0x80;
+        frame_hdr[2] = ((hdr_len >> 16) & 0xff) as u8;
+        frame_hdr[3] = ((hdr_len >> 8) & 0xff) as u8;
+        frame_hdr[4] = (hdr_len & 0xff) as u8;
+        5
+    };
+    let start_off = PREFIX_SLACK - fh_len;
+    wire[start_off..PREFIX_SLACK].copy_from_slice(&frame_hdr[..fh_len]);
+    (wire, start_off)
 }
 
 /// Runs a native RFC 9114 + RFC 9204 HTTP/3 (QUIC) server directly over `quinn`.

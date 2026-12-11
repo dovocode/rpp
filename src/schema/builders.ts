@@ -5,6 +5,7 @@ import {
   FAIL,
   type CompiledSchema,
 } from './compiler.js';
+import { defToJsonSchema } from './json-schema.js';
 import {
   SchemaError,
   type ArrayCheck,
@@ -103,6 +104,10 @@ export class BaseSchema<Output, Input = Output> implements SchemaLike<Output, In
 
   toNativeIR(): NativeSchemaIR | null {
     return defToNativeIR(this._def);
+  }
+
+  toJsonSchema(): Record<string, unknown> {
+    return defToJsonSchema(this._def);
   }
 
   optional(): BaseSchema<Output | undefined, Input | undefined> {

@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_BATCH = 2048;
-export const REQ_META_STRIDE = 16;
+export const REQ_META_STRIDE = 18;
 export const RES_META_STRIDE = 6;
 
 export const FLAG_NEEDS_PARAMS = 1 << 0;
@@ -12,6 +12,12 @@ export const FLAG_NEEDS_QUERY = 1 << 1;
 export const FLAG_NEEDS_HEADERS = 1 << 2;
 export const FLAG_NEEDS_BODY = 1 << 3;
 export const FLAG_NEEDS_PATH = 1 << 4;
+export const FLAG_NEEDS_IP = 1 << 5;
+
+export const WS_EVENT_OPEN = 0;
+export const WS_EVENT_TEXT = 1;
+export const WS_EVENT_BINARY = 2;
+export const WS_EVENT_CLOSE = 3;
 
 export const REQ_FLAG_BODY_VALIDATED = 1 << 0;
 export const REQ_FLAG_BODY_OVERFLOW = 1 << 1;
@@ -71,7 +77,22 @@ export interface NativeServerInstance {
     keyHeader?: string | null,
     includeHeaders?: boolean | null,
   ): void;
-  enableCompression(threshold?: number | null, level?: number | null): void;
+  enableCompression(
+    threshold?: number | null,
+    level?: number | null,
+    encodings?: string[] | null,
+  ): void;
+  addStaticMount(configJson: string): void;
+  addWsRoute(pattern: string, routeId: number): void;
+  setWsCallback(
+    cb: (
+      eventType: number,
+      wsId: number,
+      routeId: number,
+      payloadOrCode: string | Buffer | number | undefined,
+      metaOrReason: string | undefined,
+    ) => void,
+  ): void;
   enableRequestId(headerName?: string | null): void;
   enableJwtAuth(configJson: string): void;
   setHasCustomNotFound(val: boolean): void;
@@ -95,6 +116,24 @@ export interface NativeServerInstance {
     body: string | Buffer,
     extraHeaders?: string | null,
   ): void;
+  startStream(
+    reqId: number,
+    status: number,
+    contentType: number,
+    extraHeaders?: string | null,
+  ): boolean;
+  streamWrite(reqId: number, chunk: string | Buffer): boolean;
+  streamEnd(reqId: number): void;
+  wsSend(wsId: number, payload: string | Buffer, isBinary: boolean): boolean;
+  wsClose(wsId: number, code?: number | null, reason?: string | null): void;
+  wsSubscribe(wsId: number, topic: string): void;
+  wsUnsubscribe(wsId: number, topic: string): void;
+  wsPublish(
+    topic: string,
+    payload: string | Buffer,
+    isBinary: boolean,
+    excludeWsId?: number | null,
+  ): number;
   takeOverflowBody(reqId: number): Buffer | null;
   close(): void;
 }

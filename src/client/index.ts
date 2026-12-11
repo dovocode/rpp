@@ -17,7 +17,7 @@ import {
 import { parseQueryString } from '../server/query.js';
 import type { HttpMethod, RouteDefRecord } from '../server/types.js';
 
-type RoutesOf<App> = App extends Rpp<infer R> ? R : never;
+type RoutesOf<App> = App extends Rpp<infer R, any, any> ? R : never;
 
 type PathsForMethod<
   TRoutes extends Record<string, RouteDefRecord>,
@@ -213,7 +213,7 @@ function interpolatePath(pattern: string, params?: Record<string, unknown>): str
   return out.length === 0 ? '/' : `/${out.join('/')}`;
 }
 
-export function createClient<App extends Rpp<any>>(
+export function createClient<App extends Rpp<any, any, any>>(
   baseUrl: string,
 ): TypedClient<RoutesOf<App>> {
   const cleanBase = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;

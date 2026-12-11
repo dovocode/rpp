@@ -8,6 +8,7 @@ use crate::protocol::{
     PreparedDispatch, ResponseBuildCtx,
 };
 use crate::router::AppRouter;
+use crate::ws::WsHub;
 use bytes::Bytes;
 use http::header::HeaderValue;
 use std::future::Future;
@@ -102,6 +103,30 @@ fn send_h2_response(
     } else if let Ok(mut send) = respond.send_response(http_resp, false) {
         let _ = send.send_data(resp_body, true);
     }
+}
+
+fn send_h2_stream_response(
+    mut respond: h2::server::SendResponse<Bytes>,
+    http_resp: http::Response<()>,
+    mut rx: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+) {
+    let Ok(mut send) = respond.send_response(http_resp, false) else {
+        return;
+    };
+    tokio::spawn(async move {
+        while let Some(maybe_chunk) = rx.recv().await {
+            let Some(chunk) = maybe_chunk else {
+                break;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if send.send_data(Bytes::from(chunk), false).is_err() {
+                return;
+            }
+        }
+        let _ = send.send_data(Bytes::new(), true);
+    });
 }
 
 #[inline]
@@ -207,7 +232,7 @@ fn spawn_h2_body_task<D: RequestDispatcher>(
             return;
         }
 
-        let (http_resp, resp_body) = dispatch_http_request(
+        let (http_resp, resp_body, stream_rx) = dispatch_http_request(
             parts.method.as_str(),
             &parts.uri,
             &parts.headers,
@@ -221,7 +246,11 @@ fn spawn_h2_body_task<D: RequestDispatcher>(
         )
         .await;
 
-        send_h2_response(respond, http_resp, resp_body);
+        if let Some(rx) = stream_rx {
+            send_h2_stream_response(respond, http_resp, rx);
+        } else {
+            send_h2_response(respond, http_resp, resp_body);
+        }
     });
 }
 
@@ -298,14 +327,18 @@ pub async fn serve_h2_connection<S, D>(
                         {
                             free_slots.push(slot_idx);
                             in_flight -= 1;
-                            let (resp_head, resp_body) = finalize_http_response(
+                            let (resp_head, resp_body, stream_rx) = finalize_http_response(
                                 http_resp,
                                 &slot.ctx,
                                 &ctx.middlewares,
                                 &ctx.date_cache,
                                 ctx.alt_svc_hv.as_ref(),
                             );
-                            send_h2_response(slot.respond, resp_head, resp_body);
+                            if let Some(rx) = stream_rx {
+                                send_h2_stream_response(slot.respond, resp_head, rx);
+                            } else {
+                                send_h2_response(slot.respond, resp_head, resp_body);
+                            }
                         }
                     }
                 }
@@ -430,6 +463,8 @@ async fn handle_cleartext_h2c_or_h1<D: RequestDispatcher>(
     dispatcher: Arc<D>,
     date_cache: Arc<DateCache>,
     config: Arc<ServerConfig>,
+    ws_router: Option<Arc<AppRouter>>,
+    ws_hub: Option<Arc<WsHub>>,
     shutdown: watch::Receiver<bool>,
 ) {
     let mut prefix = Vec::with_capacity(64);
@@ -453,6 +488,8 @@ async fn handle_cleartext_h2c_or_h1<D: RequestDispatcher>(
                 dispatcher,
                 date_cache,
                 config,
+                ws_router,
+                ws_hub,
                 shutdown,
             )
             .await;
@@ -476,7 +513,7 @@ async fn handle_cleartext_h2c_or_h1<D: RequestDispatcher>(
 }
 
 /// Unified TCP accept loop supporting plain HTTP/1.1, cleartext HTTP/2 (`h2c`),
-/// and TLS with ALPN negotiation (`h2` + `http/1.1`).
+/// TLS with ALPN negotiation (`h2` + `http/1.1`), and WebSocket upgrades.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tcp_server<D: RequestDispatcher>(
     listener: TcpListener,
@@ -488,6 +525,8 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
     tls_acceptor: Option<TlsAcceptor>,
     enable_h2c: bool,
     alt_svc_hv: Option<HeaderValue>,
+    ws_router: Option<Arc<AppRouter>>,
+    ws_hub: Option<Arc<WsHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -504,6 +543,8 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
                         let config = Arc::clone(&config);
                         let conn_shutdown = shutdown.clone();
                         let alt_svc_hv = alt_svc_hv.clone();
+                        let ws_router = ws_router.clone();
+                        let ws_hub = ws_hub.clone();
 
                         if let Some(ref acceptor) = tls_acceptor {
                             let acceptor = acceptor.clone();
@@ -540,6 +581,8 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
                                         dispatcher,
                                         date_cache,
                                         config,
+                                        ws_router,
+                                        ws_hub,
                                         conn_shutdown,
                                     )
                                     .await;
@@ -555,6 +598,8 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
                                     dispatcher,
                                     date_cache,
                                     config,
+                                    ws_router,
+                                    ws_hub,
                                     conn_shutdown,
                                 )
                                 .await;
@@ -569,6 +614,8 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
                                     dispatcher,
                                     date_cache,
                                     config,
+                                    ws_router,
+                                    ws_hub,
                                     conn_shutdown,
                                 )
                                 .await;

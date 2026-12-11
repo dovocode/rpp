@@ -35,11 +35,117 @@ export interface RateLimitOptions {
   readonly headers?: boolean;
 }
 
+export type CompressionEncoding = 'br' | 'zstd' | 'gzip' | 'deflate';
+
 export interface CompressionOptions {
   /** Minimum response size in bytes before compressing. Defaults to 1024. */
   readonly threshold?: number;
   /** Compression level 1 (fastest) to 9 (smallest). Defaults to 4. */
   readonly level?: number;
+  /** Allowed encodings in preference order. Defaults to `['br', 'zstd', 'gzip', 'deflate']`. */
+  readonly encodings?: readonly CompressionEncoding[];
+}
+
+export interface StaticOptions {
+  /** Index file name for directory requests (e.g. `'index.html'`), or `false` to disable. Defaults to `'index.html'`. */
+  readonly index?: string | false;
+  /** `Cache-Control` `max-age` in seconds. Defaults to `0`. */
+  readonly maxAge?: number;
+  /** Append `, immutable` to `Cache-Control`. Defaults to `false`. */
+  readonly immutable?: boolean;
+  /** How to handle dotfiles (`.env`, `.git`). Defaults to `'ignore'` (404). */
+  readonly dotfiles?: 'ignore' | 'allow' | 'deny';
+  /** Serve pre-compressed `.br`, `.zst`, or `.gz` sibling files when accepted by client. Defaults to `true`. */
+  readonly precompressed?: boolean;
+  /** Fallback file relative to `rootDir` (e.g. `'index.html'`) for SPA client-side routing. */
+  readonly spaFallback?: string;
+}
+
+export interface StreamWriter {
+  /** Write a UTF-8 string or binary chunk immediately to the client. Returns false if client disconnected. */
+  write(chunk: string | Uint8Array): boolean;
+  /** Write a line with trailing `\n`. */
+  writeln(line: string): boolean;
+  /** Close the response stream cleanly. */
+  close(): void;
+  /** True once the stream has been closed or the client disconnected. */
+  readonly closed: boolean;
+  /** Register a callback invoked if the stream closes or client disconnects. */
+  onAbort(cb: () => void): void;
+}
+
+export interface SseEvent {
+  readonly data: string | Record<string, unknown> | unknown[];
+  readonly event?: string;
+  readonly id?: string;
+  readonly retry?: number;
+}
+
+export interface SseWriter {
+  /** Send an SSE event (objects/arrays are JSON-serialized automatically). */
+  send(event: SseEvent | string): boolean;
+  /** Send an SSE comment/keep-alive line (`: <text>\n\n`). */
+  comment(text: string): boolean;
+  /** Close the SSE stream. */
+  close(): void;
+  readonly closed: boolean;
+  onAbort(cb: () => void): void;
+}
+
+export interface WebSocketConnection<
+  TParams = Record<string, string>,
+  TData = Record<string, unknown>,
+> {
+  readonly id: number;
+  readonly path: string;
+  readonly params: TParams;
+  readonly query: Record<string, string | undefined>;
+  readonly headers: Record<string, string | undefined>;
+  readonly ip: string;
+  /** Per-connection user data bag (persists from `open` through `message` and `close`). */
+  data: TData;
+  /** Send a text or binary WebSocket frame. Returns false if connection is closed. */
+  send(data: string | Uint8Array | ArrayBuffer): boolean;
+  /** Close the WebSocket connection with an optional RFC 6455 close code & reason. */
+  close(code?: number, reason?: string): void;
+  /** Subscribe this socket to a native Rust pub/sub topic. */
+  subscribe(topic: string): void;
+  /** Unsubscribe this socket from a native Rust pub/sub topic. */
+  unsubscribe(topic: string): void;
+  /** Broadcast a message to all subscribers of `topic` directly in Rust (excludes self by default). */
+  publish(topic: string, data: string | Uint8Array | ArrayBuffer, includeSelf?: boolean): number;
+}
+
+export interface WebSocketHandlers<
+  TParams = Record<string, string>,
+  TData = Record<string, unknown>,
+> {
+  open?(ws: WebSocketConnection<TParams, TData>): void | Promise<void>;
+  message?(
+    ws: WebSocketConnection<TParams, TData>,
+    data: string | Uint8Array,
+    isBinary: boolean,
+  ): void | Promise<void>;
+  close?(ws: WebSocketConnection<TParams, TData>, code: number, reason: string): void | Promise<void>;
+  error?(ws: WebSocketConnection<TParams, TData>, error: unknown): void;
+}
+
+export interface OpenApiServer {
+  readonly url: string;
+  readonly description?: string;
+}
+
+export interface OpenApiOptions {
+  readonly title?: string;
+  readonly version?: string;
+  readonly description?: string;
+  readonly servers?: readonly OpenApiServer[];
+  readonly securitySchemes?: Record<string, Record<string, unknown>>;
+}
+
+export interface DocsOptions extends OpenApiOptions {
+  /** Path where the OpenAPI 3.1 JSON spec is served. Defaults to `'/openapi.json'`. */
+  readonly specPath?: string;
 }
 
 export interface JwtMiddlewareOptions {
@@ -159,18 +265,37 @@ export type ExtractPathParams<Path extends string> = string extends Path
   ? Record<string, string | undefined>
   : ExtractFromSegments<SplitPathSegments<Path>>;
 
+export type JoinPath<Prefix extends string, Path extends string> = Prefix extends ''
+  ? Path
+  : Path extends '/'
+    ? Prefix extends `${infer Clean}/`
+      ? Clean extends ''
+        ? '/'
+        : Clean
+      : Prefix
+    : Prefix extends `${infer Clean}/`
+      ? Path extends `/${infer Rest}`
+        ? `${Clean}/${Rest}`
+        : `${Clean}/${Path}`
+      : Path extends `/${infer Rest}`
+        ? `${Prefix}/${Rest}`
+        : `${Prefix}/${Path}`;
+
 export interface RouteSchemas<
   TParams extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
   TQuery extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
   THeaders extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
   TBody extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
   TResponse extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,
+  TVariables extends Record<string, any> = Record<string, any>,
 > {
   readonly params?: TParams;
   readonly query?: TQuery;
   readonly headers?: THeaders;
   readonly body?: TBody;
   readonly response?: TResponse;
+  /** Per-route middlewares executed before this route's handler (no overhead on other routes). */
+  readonly use?: readonly Middleware<TVariables>[];
   /** Default HTTP status code returned by this route (defaults to 200). */
   readonly status?: number;
   /** Disable Rust native body pre-validation for this route (defaults to true when supported). */
@@ -179,6 +304,16 @@ export interface RouteSchemas<
   readonly rawBody?: boolean;
   /** Override Rust request-extraction flags bitmask (used by adapters). */
   readonly flags?: number;
+  /** OpenAPI 3.1 operation summary. */
+  readonly summary?: string;
+  /** OpenAPI 3.1 operation description. */
+  readonly description?: string;
+  /** OpenAPI 3.1 operation tags. */
+  readonly tags?: readonly string[];
+  /** OpenAPI 3.1 operationId. */
+  readonly operationId?: string;
+  /** Mark this operation as deprecated in OpenAPI 3.1 output. */
+  readonly deprecated?: boolean;
 }
 
 export class HttpError extends Error {
@@ -236,6 +371,7 @@ export interface Context<
   THeaders = Record<string, string | undefined>,
   TBody = unknown,
   TResponse = unknown,
+  TVariables extends Record<string, any> = Record<string, any>,
 > {
   readonly params: TParams;
   readonly query: TQuery;
@@ -243,10 +379,19 @@ export interface Context<
   readonly body: TBody;
   readonly method: HttpMethod;
   readonly path: string;
+  /** Resolved client IP address (respects `trustProxy` server option). */
+  readonly ip: string;
   /** Parsed request cookies (lazily parsed from the `Cookie` header). */
   readonly cookies: Record<string, string | undefined>;
   /** Verified JWT claims populated by `app.jwt(...)` native Rust middleware. */
   readonly jwt: Record<string, unknown> | undefined;
+  /** Read-only view of typed per-request variables populated via `c.set(key, value)`. */
+  readonly var: Readonly<TVariables>;
+
+  /** Store a typed per-request variable (accessible downstream via `c.get` / `c.var`). */
+  set<K extends keyof TVariables>(key: K, value: TVariables[K]): void;
+  /** Read a typed per-request variable set by upstream middleware. */
+  get<K extends keyof TVariables>(key: K): TVariables[K];
 
   /** Case-insensitive lookup for an incoming request header. */
   reqHeader(name: string): string | undefined;
@@ -285,6 +430,16 @@ export interface Context<
   ): TypedResponse<Uint8Array>;
   empty(statusOrInit?: ResponseInitLike): TypedResponse<void>;
   redirect(location: string, status?: 301 | 302 | 307 | 308): TypedResponse<void>;
+  /** Stream response chunks natively across HTTP/1.1 (chunked), HTTP/2, and HTTP/3 without buffering. */
+  stream(
+    producer: (writer: StreamWriter) => void | Promise<void>,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<void>;
+  /** Stream Server-Sent Events (`text/event-stream`) natively across HTTP/1.1, HTTP/2, and HTTP/3. */
+  sse(
+    producer: (writer: SseWriter) => void | Promise<void>,
+    statusOrInit?: ResponseInitLike,
+  ): TypedResponse<void>;
 }
 
 export type HandlerReturn<TResponse> = unknown extends TResponse
@@ -297,22 +452,30 @@ export type RouteHandler<
   THeaders,
   TBody,
   TResponse,
+  TVariables extends Record<string, any> = Record<string, any>,
 > = (
-  c: Context<TParams, TQuery, THeaders, TBody, TResponse>,
+  c: Context<TParams, TQuery, THeaders, TBody, TResponse, TVariables>,
 ) => HandlerReturn<TResponse> | Promise<HandlerReturn<TResponse>>;
 
-export type Middleware = (
-  c: Context<any, any, any, any, any>,
+export type Middleware<TVariables extends Record<string, any> = Record<string, any>> = (
+  c: Context<any, any, any, any, any, TVariables>,
   next: () => void | TypedResponse<any> | Promise<void | TypedResponse<any>>,
 ) => void | TypedResponse<any> | Promise<void | TypedResponse<any>>;
 
-export type ErrorHandler = (
+export type ErrorHandler<TVariables extends Record<string, any> = Record<string, any>> = (
   err: unknown,
-  c: Context<any, any, any, any, any>,
+  c: Context<any, any, any, any, any, TVariables>,
 ) => TypedResponse<any> | string | Promise<TypedResponse<any> | string>;
 
-export type NotFoundHandler = (
-  c: Context<Record<string, never>, Record<string, string | undefined>, Record<string, string | undefined>, unknown, unknown>,
+export type NotFoundHandler<TVariables extends Record<string, any> = Record<string, any>> = (
+  c: Context<
+    Record<string, never>,
+    Record<string, string | undefined>,
+    Record<string, string | undefined>,
+    unknown,
+    unknown,
+    TVariables
+  >,
 ) => TypedResponse<any> | string | Promise<TypedResponse<any> | string>;
 
 export interface TlsOptions {
@@ -351,6 +514,14 @@ export interface ServerOptions {
   http3?: boolean;
   /** `Alt-Svc` header `ma=` lifetime in seconds when HTTP/3 is enabled. Defaults to 86400. */
   altSvcMaxAge?: number;
+  /**
+   * Trust reverse-proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`) when resolving `c.ip`.
+   * - `false` (default): always use the direct socket peer IP.
+   * - `true`: trust the left-most client IP in `X-Forwarded-For` (or `X-Real-IP`).
+   * - `number`: trust `N` proxy hops from the right of `X-Forwarded-For`.
+   * - `readonly string[]`: trust `X-Forwarded-For` only when the direct peer IP is in this allowlist.
+   */
+  trustProxy?: boolean | number | readonly string[];
 }
 
 export interface ListenOptions {

@@ -5,8 +5,10 @@ mod jwt;
 mod middleware;
 mod protocol;
 mod router;
+mod static_files;
 mod tls;
 mod validator;
+mod ws;
 
 use crate::h2_h3::{bind_udp_socket, run_tcp_server};
 use crate::h3_native::run_native_h3_server;
@@ -21,6 +23,7 @@ use crate::middleware::{
 };
 use crate::router::AppRouter;
 use crate::tls::{build_tls_bundle, ensure_crypto_provider};
+use crate::ws::{call_js_ws_events, ws_tsfn_finalize, WsHub, WsOutMsg};
 use bytes::Buf;
 use napi::bindgen_prelude::*;
 use napi::{sys, Env, JsBuffer, JsFunction, NapiRaw};
@@ -33,11 +36,11 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_BATCH: usize = 2048;
-const REQ_META_STRIDE: usize = 16;
+const REQ_META_STRIDE: usize = 18;
 const RES_META_STRIDE: usize = 6;
 
 const REQ_FLAG_BODY_VALIDATED: u32 = 1 << 0;
@@ -72,6 +75,7 @@ struct BridgeState {
     local_batch: UnsafeCell<Vec<PendingRequest>>,
     local_req_ids: UnsafeCell<Box<[u32; MAX_BATCH]>>,
     async_pending: Mutex<HashMap<u32, ResponseSink>>,
+    active_streams: Mutex<HashMap<u32, mpsc::UnboundedSender<Option<Vec<u8>>>>>,
     overflow_bodies: Mutex<HashMap<u32, Vec<u8>>>,
     rewake: Notify,
     next_req_id: AtomicU32,
@@ -328,6 +332,20 @@ unsafe extern "C" fn call_js_batch(
                 (0, 0)
             };
 
+            // Pack direct peer IP (only when FLAG_NEEDS_IP is set)
+            let (ip_off, ip_len) = if let Some(ref ip) = req.peer_ip {
+                if !ip.is_empty() && byte_cursor + ip.len() <= req_bytes_len {
+                    let off = byte_cursor;
+                    req_bytes[off..off + ip.len()].copy_from_slice(ip);
+                    byte_cursor += ip.len();
+                    (off as u32, ip.len() as u32)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+
             let base = i * REQ_META_STRIDE;
             req_meta[base] = req.route_id;
             req_meta[base + 1] = req_id;
@@ -345,6 +363,8 @@ unsafe extern "C" fn call_js_batch(
             req_meta[base + 13] = param_count;
             req_meta[base + 14] = jwt_off;
             req_meta[base + 15] = jwt_len;
+            req_meta[base + 16] = ip_off;
+            req_meta[base + 17] = ip_len;
 
             // Pre-clear response status slot
             res_meta[i * RES_META_STRIDE] = 0;
@@ -427,6 +447,7 @@ unsafe extern "C" fn call_js_batch(
                     content_type: ct,
                     body,
                     extra_headers,
+                    stream_rx: None,
                 });
             }
         }
@@ -577,6 +598,9 @@ pub fn verify_cookie(signed: String, secret: String) -> Option<String> {
 #[napi]
 pub struct NativeServer {
     router: Option<AppRouter>,
+    ws_router: Option<AppRouter>,
+    ws_has_routes: bool,
+    ws_hub: Option<Arc<WsHub>>,
     middlewares: Option<NativeMiddlewareStack>,
     bridge: Option<Arc<BridgeState>>,
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -592,6 +616,9 @@ impl NativeServer {
         let cfg = ServerConfig::default();
         Self {
             router: Some(AppRouter::new()),
+            ws_router: Some(AppRouter::new()),
+            ws_has_routes: false,
+            ws_hub: None,
             middlewares: Some(NativeMiddlewareStack::default()),
             bridge: None,
             shutdown_tx: None,
@@ -648,7 +675,12 @@ impl NativeServer {
     }
 
     #[napi]
-    pub fn enable_compression(&mut self, threshold: Option<u32>, level: Option<u32>) -> Result<()> {
+    pub fn enable_compression(
+        &mut self,
+        threshold: Option<u32>,
+        level: Option<u32>,
+        encodings: Option<Vec<String>>,
+    ) -> Result<()> {
         let mws = self
             .middlewares
             .as_mut()
@@ -656,7 +688,75 @@ impl NativeServer {
         mws.compression = Some(CompressionMiddleware::new(
             threshold.unwrap_or(1024) as usize,
             level.unwrap_or(4),
+            encodings.as_deref(),
         ));
+        Ok(())
+    }
+
+    #[napi]
+    pub fn add_static_mount(&mut self, config_json: String) -> Result<()> {
+        let mws = self
+            .middlewares
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Server already started"))?;
+        mws.static_files
+            .add_mount_json(&config_json)
+            .map_err(Error::from_reason)?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn add_ws_route(&mut self, pattern: String, route_id: u32) -> Result<()> {
+        let ws_router = self
+            .ws_router
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Cannot add WebSocket routes after server has started"))?;
+        ws_router
+            .add_route("GET", &pattern, route_id, 0, None)
+            .map_err(Error::from_reason)?;
+        self.ws_has_routes = true;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn set_ws_callback(&mut self, env: Env, ws_callback: JsFunction) -> Result<()> {
+        let hub = WsHub::new();
+        let raw_env = env.raw();
+        let context_ptr = Arc::into_raw(Arc::clone(&hub)) as *mut c_void;
+        let mut resource_name = ptr::null_mut();
+        let name_bytes = b"rpp_ws_dispatch";
+        unsafe {
+            sys::napi_create_string_utf8(
+                raw_env,
+                name_bytes.as_ptr() as *const std::ffi::c_char,
+                name_bytes.len(),
+                &mut resource_name,
+            );
+        }
+        let mut raw_tsfn: sys::napi_threadsafe_function = ptr::null_mut();
+        let status = unsafe {
+            sys::napi_create_threadsafe_function(
+                raw_env,
+                ws_callback.raw(),
+                ptr::null_mut(),
+                resource_name,
+                0,
+                1,
+                context_ptr,
+                Some(ws_tsfn_finalize),
+                context_ptr,
+                Some(call_js_ws_events),
+                &mut raw_tsfn,
+            )
+        };
+        if status != sys::Status::napi_ok {
+            unsafe {
+                let _ = Arc::from_raw(context_ptr as *const WsHub);
+            }
+            return Err(Error::from_reason("Failed to create WebSocket TSFN"));
+        }
+        hub.set_tsfn(raw_tsfn);
+        self.ws_hub = Some(hub);
         Ok(())
     }
 
@@ -839,6 +939,7 @@ impl NativeServer {
             local_batch: UnsafeCell::new(Vec::with_capacity(128)),
             local_req_ids: UnsafeCell::new(Box::new([0u32; MAX_BATCH])),
             async_pending: Mutex::new(HashMap::new()),
+            active_streams: Mutex::new(HashMap::new()),
             overflow_bodies: Mutex::new(HashMap::new()),
             rewake: Notify::new(),
             next_req_id: AtomicU32::new(1),
@@ -982,6 +1083,13 @@ impl NativeServer {
         };
 
         let enable_h2c = !enable_tls && enable_http2;
+        let ws_router_arc = if self.ws_has_routes {
+            self.ws_router.take().map(Arc::new)
+        } else {
+            self.ws_router.take();
+            None
+        };
+        let ws_hub_arc = self.ws_hub.clone();
         let tcp_date_cache = Arc::clone(&date_cache);
         let tcp_router = Arc::clone(&router_arc);
         let tcp_middlewares = Arc::clone(&middlewares_arc);
@@ -1004,6 +1112,8 @@ impl NativeServer {
                 tls_acceptor,
                 enable_h2c,
                 alt_svc_hv,
+                ws_router_arc,
+                ws_hub_arc,
                 tcp_shutdown,
             )
             .await;
@@ -1074,7 +1184,137 @@ impl NativeServer {
             content_type: content_type as u8,
             body: body_bytes,
             extra_headers: hdr_bytes,
+            stream_rx: None,
         });
+    }
+
+    #[napi]
+    pub fn start_stream(
+        &self,
+        req_id: u32,
+        status: u32,
+        content_type: u32,
+        extra_headers: Option<String>,
+    ) -> bool {
+        let Some(ref bridge) = self.bridge else {
+            return false;
+        };
+        let Some(tx) = bridge.async_pending.lock().remove(&req_id) else {
+            return false;
+        };
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+        bridge.active_streams.lock().insert(req_id, stream_tx);
+        let hdr_bytes = extra_headers.map(|s| s.into_bytes()).unwrap_or_default();
+        tx.send(HttpResponse {
+            status: status as u16,
+            content_type: content_type as u8,
+            body: SmallBytes::Empty,
+            extra_headers: hdr_bytes,
+            stream_rx: Some(stream_rx),
+        });
+        true
+    }
+
+    #[napi]
+    pub fn stream_write(&self, req_id: u32, chunk: Either<String, Buffer>) -> bool {
+        let Some(ref bridge) = self.bridge else {
+            return false;
+        };
+        let bytes = match chunk {
+            Either::A(s) => s.into_bytes(),
+            Either::B(b) => b.as_ref().to_vec(),
+        };
+        let streams = bridge.active_streams.lock();
+        if let Some(stx) = streams.get(&req_id) {
+            stx.send(Some(bytes)).is_ok()
+        } else {
+            false
+        }
+    }
+
+    #[napi]
+    pub fn stream_end(&self, req_id: u32) {
+        let Some(ref bridge) = self.bridge else {
+            return;
+        };
+        if let Some(stx) = bridge.active_streams.lock().remove(&req_id) {
+            let _ = stx.send(None);
+        }
+    }
+
+    #[napi]
+    pub fn ws_send(
+        &self,
+        ws_id: u32,
+        payload: Either<String, Buffer>,
+        is_binary: bool,
+    ) -> bool {
+        let Some(ref hub) = self.ws_hub else {
+            return false;
+        };
+        let msg = if is_binary {
+            match payload {
+                Either::A(s) => WsOutMsg::Binary(s.into_bytes()),
+                Either::B(b) => WsOutMsg::Binary(b.as_ref().to_vec()),
+            }
+        } else {
+            match payload {
+                Either::A(s) => WsOutMsg::Text(s),
+                Either::B(b) => WsOutMsg::Text(String::from_utf8_lossy(b.as_ref()).into_owned()),
+            }
+        };
+        hub.send(ws_id, msg)
+    }
+
+    #[napi]
+    pub fn ws_close(&self, ws_id: u32, code: Option<u32>, reason: Option<String>) {
+        if let Some(ref hub) = self.ws_hub {
+            hub.send(
+                ws_id,
+                WsOutMsg::Close(code.unwrap_or(1000) as u16, reason.unwrap_or_default()),
+            );
+        }
+    }
+
+    #[napi]
+    pub fn ws_subscribe(&self, ws_id: u32, topic: String) {
+        if let Some(ref hub) = self.ws_hub {
+            hub.subscribe(ws_id, topic);
+        }
+    }
+
+    #[napi]
+    pub fn ws_unsubscribe(&self, ws_id: u32, topic: String) {
+        if let Some(ref hub) = self.ws_hub {
+            hub.unsubscribe(ws_id, &topic);
+        }
+    }
+
+    #[napi]
+    pub fn ws_publish(
+        &self,
+        topic: String,
+        payload: Either<String, Buffer>,
+        is_binary: bool,
+        exclude_ws_id: Option<u32>,
+    ) -> u32 {
+        let Some(ref hub) = self.ws_hub else {
+            return 0;
+        };
+        if is_binary {
+            match payload {
+                Either::A(s) => hub.publish_binary(&topic, s.as_bytes(), exclude_ws_id),
+                Either::B(b) => hub.publish_binary(&topic, b.as_ref(), exclude_ws_id),
+            }
+        } else {
+            match payload {
+                Either::A(s) => hub.publish_text(&topic, &s, exclude_ws_id),
+                Either::B(b) => {
+                    let s = String::from_utf8_lossy(b.as_ref());
+                    hub.publish_text(&topic, &s, exclude_ws_id)
+                }
+            }
+        }
     }
 
     #[napi]
@@ -1089,6 +1329,9 @@ impl NativeServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
+        if let Some(hub) = self.ws_hub.take() {
+            hub.shutdown();
+        }
         if let Some(bridge) = self.bridge.take() {
             bridge.closed.store(true, Ordering::Release);
             {
@@ -1097,6 +1340,7 @@ impl NativeServer {
                 q.items.clear();
             }
             bridge.async_pending.lock().clear();
+            bridge.active_streams.lock().clear();
             bridge.overflow_bodies.lock().clear();
 
             let raw_tsfn = bridge.tsfn.swap(ptr::null_mut(), Ordering::AcqRel)
