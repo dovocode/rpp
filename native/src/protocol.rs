@@ -43,6 +43,7 @@ pub struct ResponseBuildCtx {
 
 pub enum PreparedDispatch {
     Immediate((Response<()>, Bytes)),
+    ImmediateStream((Response<()>, mpsc::UnboundedReceiver<Option<Vec<u8>>>)),
     Pending {
         pending: PendingRequest,
         ctx: ResponseBuildCtx,
@@ -251,10 +252,22 @@ where
         let ae = headers
             .get(http::header::ACCEPT_ENCODING)
             .map(|v| v.as_bytes());
-        if let Some(static_resp) = middlewares
+        if let Some(mut static_resp) = middlewares
             .static_files
             .try_serve(method_idx, path_str, inm, ims, rng, ae)
         {
+            if let Some(stream_rx) = static_resp.stream_rx.take() {
+                let head = build_http_stream_head(
+                    &static_resp,
+                    date_cache,
+                    if has_native_mw { Some(middlewares) } else { None },
+                    origin_owned.as_deref(),
+                    rate_decision.as_ref(),
+                    req_id_owned.as_deref(),
+                    alt_svc_hv,
+                );
+                return PreparedDispatch::ImmediateStream((head, stream_rx));
+            }
             return PreparedDispatch::Immediate(build_http_response(
                 static_resp,
                 date_cache,
@@ -471,6 +484,7 @@ pub async fn dispatch_http_request<D: RequestDispatcher>(
         },
     ) {
         PreparedDispatch::Immediate((head, body)) => (head, body, None),
+        PreparedDispatch::ImmediateStream((head, rx)) => (head, Bytes::new(), Some(rx)),
         PreparedDispatch::Pending { pending, ctx } => {
             dispatcher.enqueue(pending);
             let response = match rx_slot.unwrap().await {

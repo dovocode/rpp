@@ -65,6 +65,9 @@ export class RppContext<
 
   private _cookiesCache: Record<string, string | undefined> | undefined;
   private _vars: Record<string, any> | undefined;
+  private _abortCtrl: AbortController | undefined;
+  _onWatchAbort: (() => void) | undefined;
+  private _watchAbortAttached = false;
 
   _status = 200;
   _ct = CT_TEXT;
@@ -119,6 +122,9 @@ export class RppContext<
     this.ip = ip;
     this._cookiesCache = undefined;
     this._vars = undefined;
+    this._abortCtrl = undefined;
+    this._onWatchAbort = undefined;
+    this._watchAbortAttached = false;
     this._status = defaultStatus;
     this._ct = CT_TEXT;
     this._body = null;
@@ -128,6 +134,26 @@ export class RppContext<
     this._responded = false;
     this._streamProducer = null;
     return this;
+  }
+
+  get signal(): AbortSignal {
+    if (this._abortCtrl === undefined) {
+      this._abortCtrl = new AbortController();
+    }
+    if (!this._watchAbortAttached && this._onWatchAbort !== undefined) {
+      this._watchAbortAttached = true;
+      this._onWatchAbort();
+    }
+    return this._abortCtrl.signal;
+  }
+
+  _abort(reason?: unknown): void {
+    if (this._abortCtrl === undefined) {
+      this._abortCtrl = new AbortController();
+    }
+    if (!this._abortCtrl.signal.aborted) {
+      this._abortCtrl.abort(reason);
+    }
   }
 
   get var(): Readonly<TVariables> {

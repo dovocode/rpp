@@ -180,6 +180,9 @@ fn enqueue_inline_h2_request<D: RequestDispatcher>(
         PreparedDispatch::Immediate((http_resp, resp_body)) => {
             send_h2_response(respond, http_resp, resp_body);
         }
+        PreparedDispatch::ImmediateStream((http_resp, stream_rx)) => {
+            send_h2_stream_response(respond, http_resp, stream_rx);
+        }
         PreparedDispatch::Pending { pending, ctx: rctx } => {
             let slot_idx = allocated_slot.expect("slot allocated for pending request");
             slots[slot_idx as usize] = Some(PendingH2Slot {

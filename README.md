@@ -230,11 +230,15 @@ const app = rpp()
       sse.send({ id: '1', event: 'token', data: { text: 'Hello' } });
     }),
   )
-  // Native RFC 6455 WebSockets with typed params and Rust pub/sub topics
+  // Native RFC 6455 WebSockets with typed params, JWT pre-upgrade auth, subprotocols, and Rust pub/sub
   .ws('/chat/:room', {
+    requireJwt: true,
+    protocols: ['chat.v2', 'chat.v1'],
+    maxPayloadBytes: 1024 * 1024,
+    maxBackpressure: 256,
     open(ws) {
       ws.subscribe(ws.params.room);
-      ws.send(`Joined ${ws.params.room}`);
+      ws.send(`Joined ${ws.params.room} as ${ws.jwt?.sub}`);
     },
     message(ws, data) {
       ws.publish(ws.params.room, data);
@@ -243,6 +247,36 @@ const app = rpp()
 
 // Broadcast from anywhere in your server directly in Rust:
 app.publish('general', 'Server maintenance in 5 minutes');
+```
+
+### Asymmetric JWT / JWKS, Lifecycle Hooks & Production Middlewares
+
+```ts
+import { createClient, createJwksVerifier, rpp } from '@dovocode/rpp';
+
+const jwks = createJwksVerifier({ uri: 'https://auth.example.com/.well-known/jwks.json', iss: 'https://auth.example.com' });
+
+const app = rpp()
+  .logger({ format: 'json' })
+  .etag()
+  .csrf({ origin: 'https://app.example.com' })
+  .timeout(5000)
+  // Native Rust verification for RS256/384/512, ES256/384, EdDSA (PEM or JWK) and HS256/384/512
+  .jwt({ alg: 'EdDSA', publicKey: process.env.JWT_PUBLIC_PEM!, exclude: ['/health'] })
+  .onReady(() => console.log('Ready'))
+  .onClose(() => console.log('Drained'))
+  .get('/health', () => ({ ok: true }))
+  .get('/search', async (c) => {
+    // Lazily bound AbortSignal aborts on client disconnect or app.timeout()
+    const res = await fetch('https://upstream.internal/search', { signal: c.signal });
+    return res.json();
+  });
+
+// Zero-port typed in-memory client for tests (or pass a URL + custom fetch/headers/timeoutMs):
+const client = createClient(app, { headers: { authorization: 'Bearer ...' } });
+
+// Graceful shutdown: stops accepting new connections, sends H2/H3 GOAWAY, drains in-flight requests:
+await app.close({ timeoutMs: 5000 });
 ```
 
 ### OpenAPI 3.1 Docs & In-Memory Testing (`app.request`)

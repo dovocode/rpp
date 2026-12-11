@@ -46,6 +46,19 @@ type HasRequiredParams<T> = HasParams<T> extends false
 
 export type BodyFormat = 'json' | 'toml' | 'form' | 'multipart' | 'binary';
 
+export interface ClientOptions {
+  /** Custom `fetch` implementation (defaults to global `fetch`). */
+  readonly fetch?: typeof fetch;
+  /** Default headers (static object or sync/async factory called per request). */
+  readonly headers?:
+    | Record<string, string>
+    | (() => Record<string, string> | Promise<Record<string, string>>);
+  /** Default per-request timeout in milliseconds. */
+  readonly timeoutMs?: number;
+  /** Default `AbortSignal` applied to requests. */
+  readonly signal?: AbortSignal;
+}
+
 type RequestOptionsFor<Def extends RouteDefRecord> =
   (HasParams<Def['params']> extends false
     ? { params?: never }
@@ -56,6 +69,8 @@ type RequestOptionsFor<Def extends RouteDefRecord> =
       query?: Def['query'];
       headers?: Record<string, string>;
       format?: BodyFormat;
+      signal?: AbortSignal;
+      timeoutMs?: number;
     };
 
 type NeedsArg<Def extends RouteDefRecord> = HasRequiredParams<Def['params']> extends true
@@ -213,10 +228,60 @@ function interpolatePath(pattern: string, params?: Record<string, unknown>): str
   return out.length === 0 ? '/' : `/${out.join('/')}`;
 }
 
+function combineSignals(
+  signals: ReadonlyArray<AbortSignal | undefined>,
+  timeoutMs: number | undefined,
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  const active = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (active.length === 0 && timeoutMs === undefined) {
+    return { signal: undefined, cleanup: () => {} };
+  }
+  const ctrl = new AbortController();
+  const cleanups: Array<() => void> = [];
+  for (const sig of active) {
+    if (sig.aborted) {
+      ctrl.abort(sig.reason);
+      return { signal: ctrl.signal, cleanup: () => {} };
+    }
+    const onAbort = () => ctrl.abort(sig.reason);
+    sig.addEventListener('abort', onAbort, { once: true });
+    cleanups.push(() => sig.removeEventListener('abort', onAbort));
+  }
+  if (timeoutMs !== undefined) {
+    const timer = setTimeout(() => {
+      ctrl.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    cleanups.push(() => clearTimeout(timer));
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      for (const fn of cleanups) fn();
+    },
+  };
+}
+
+/**
+ * Creates a fully type-safe HTTP RPC client from either:
+ * - a base URL string (`createClient<typeof app>('http://localhost:3000', opts?)`), OR
+ * - an `Rpp` instance directly (`createClient(app, opts?)`) for zero-port in-memory testing!
+ */
 export function createClient<App extends Rpp<any, any, any>>(
-  baseUrl: string,
+  baseUrlOrApp: string | App,
+  clientOptions: ClientOptions = {},
 ): TypedClient<RoutesOf<App>> {
-  const cleanBase = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
+  const isInMemoryApp =
+    typeof baseUrlOrApp !== 'string' &&
+    typeof (baseUrlOrApp as any)?.request === 'function';
+  const cleanBase =
+    typeof baseUrlOrApp === 'string'
+      ? baseUrlOrApp.endsWith('/')
+        ? baseUrlOrApp.slice(0, -1)
+        : baseUrlOrApp
+      : '';
+  const fetchFn: (input: string, init?: RequestInit) => Promise<Response> = isInMemoryApp
+    ? (input, init) => (baseUrlOrApp as Rpp<any, any, any>).request(input, init)
+    : (clientOptions.fetch ?? globalThis.fetch);
 
   const request = async (route: string, options?: any): Promise<ClientResponse<any>> => {
     const spaceIdx = route.indexOf(' ');
@@ -232,7 +297,11 @@ export function createClient<App extends Rpp<any, any, any>>(
       if (qsStr) path += `?${qsStr}`;
     }
 
-    const headers: Record<string, string> = { ...(options?.headers ?? {}) };
+    const baseHeaders =
+      typeof clientOptions.headers === 'function'
+        ? await clientOptions.headers()
+        : (clientOptions.headers ?? {});
+    const headers: Record<string, string> = { ...baseHeaders, ...(options?.headers ?? {}) };
     const existingCt = headers['content-type'] ?? headers['Content-Type'];
     const fmt: BodyFormat | undefined = options?.format;
     let body: BodyInit | undefined;
@@ -264,11 +333,22 @@ export function createClient<App extends Rpp<any, any, any>>(
       }
     }
 
-    const res = await fetch(`${cleanBase}${path}`, {
-      method,
-      headers,
-      body,
-    });
+    const { signal, cleanup } = combineSignals(
+      [clientOptions.signal, options?.signal],
+      options?.timeoutMs ?? clientOptions.timeoutMs,
+    );
+
+    let res: Response;
+    try {
+      res = await fetchFn(isInMemoryApp ? path : `${cleanBase}${path}`, {
+        method,
+        headers,
+        body,
+        ...(signal ? { signal } : {}),
+      });
+    } finally {
+      cleanup();
+    }
 
     const contentType = res.headers.get('content-type') ?? '';
     const ctCode = classifyContentTypeString(contentType);

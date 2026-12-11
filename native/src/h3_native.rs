@@ -1144,11 +1144,44 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         let ims = find_header(&parsed.headers, &scratch, b"if-modified-since");
         let rng = find_header(&parsed.headers, &scratch, b"range");
         let ae = find_header(&parsed.headers, &scratch, b"accept-encoding");
-        if let Some(static_resp) = ctx
+        if let Some(mut static_resp) = ctx
             .middlewares
             .static_files
             .try_serve(method_idx, path_str, inm, ims, rng, ae)
         {
+            if let Some(mut stream_rx) = static_resp.stream_rx.take() {
+                let (wire, off) = encode_h3_stream_headers_frame(
+                    &static_resp,
+                    &ctx.date_cache,
+                    if has_native_mw { Some(&ctx.middlewares) } else { None },
+                    origin_owned.as_deref(),
+                    rate_decision.as_ref(),
+                    req_id_owned.as_deref(),
+                );
+                if send.write_all(&wire[off..]).await.is_err() {
+                    return;
+                }
+                if !is_head && static_resp.status != 204 && static_resp.status != 304 {
+                    let mut frame_buf = Vec::with_capacity(4096);
+                    while let Some(maybe_chunk) = stream_rx.recv().await {
+                        let Some(chunk) = maybe_chunk else {
+                            break;
+                        };
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        frame_buf.clear();
+                        frame_buf.push(0x00); // H3 DATA frame type
+                        encode_quic_varint(chunk.len() as u64, &mut frame_buf);
+                        frame_buf.extend_from_slice(&chunk);
+                        if send.write_all(&frame_buf).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let _ = send.finish();
+                return;
+            }
             let (wire, off) = encode_h3_response_frame(
                 &static_resp,
                 &ctx.date_cache,

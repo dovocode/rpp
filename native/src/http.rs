@@ -160,6 +160,14 @@ impl ResponseSink {
             }
         }
     }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        match self {
+            ResponseSink::Oneshot(tx) => tx.is_closed(),
+            ResponseSink::Channel { tx, .. } => tx.is_closed(),
+        }
+    }
 }
 
 pub struct PendingRequest {
@@ -446,6 +454,9 @@ pub async fn handle_http1_connection<S, D>(
     loop {
         // Read bytes if buffer doesn't contain a full request yet
         if read_buf.is_empty() {
+            if *shutdown.borrow() {
+                return;
+            }
             if read_buf.capacity() < 4096 {
                 read_buf.reserve(8192);
             }
@@ -883,10 +894,21 @@ pub async fn handle_http1_connection<S, D>(
                 // 3. Native JWT Authentication -> 401 directly in Rust!
                 if let Some(ref jwt_mw) = middlewares.jwt_auth {
                     if !jwt_mw.is_excluded(path_str) {
-                        match jwt_mw.authenticate(
-                            mw_meta.auth_header.as_deref(),
-                            mw_meta.cookie_header.as_deref(),
-                        ) {
+                        let auth_res = jwt_mw
+                            .authenticate(
+                                mw_meta.auth_header.as_deref(),
+                                mw_meta.cookie_header.as_deref(),
+                            )
+                            .or_else(|err| {
+                                // Browser WebSockets cannot send Authorization headers; allow ?token=... on WS upgrades
+                                if has_ws && method_idx == METHOD_GET && mw_meta.is_ws_upgrade {
+                                    if let Some(tok) = extract_query_token(raw_query_slice) {
+                                        return jwt_mw.verify_token_bytes(tok).map(Some);
+                                    }
+                                }
+                                Err(err)
+                            });
+                        match auth_res {
                             Ok(payload) => {
                                 jwt_payload = payload;
                             }
@@ -921,6 +943,49 @@ pub async fn handle_http1_connection<S, D>(
                     (&mw_meta.ws_key, &ws_router, &ws_hub)
                 {
                     if let Some(ws_match) = ws_r.lookup(METHOD_GET, path_str) {
+                        let ws_route_id = ws_match.entry.id;
+                        let ws_cfg = hub.get_route_config(ws_route_id);
+
+                        // Pre-upgrade JWT check (supports Authorization header, cookie, or ?token=...)
+                        if ws_cfg.require_jwt && jwt_payload.is_none() {
+                            let verified = if let Some(ref jwt_mw) = middlewares.jwt_auth {
+                                match jwt_mw.authenticate(
+                                    mw_meta.auth_header.as_deref(),
+                                    mw_meta.cookie_header.as_deref(),
+                                ) {
+                                    Ok(Some(p)) => Ok(p),
+                                    _ => match extract_query_token(raw_query_slice) {
+                                        Some(tok) => jwt_mw.verify_token_bytes(tok),
+                                        None => Err("Missing authentication token"),
+                                    },
+                                }
+                            } else {
+                                Err("JWT middleware not configured")
+                            };
+                            match verified {
+                                Ok(payload) => {
+                                    jwt_payload = Some(payload);
+                                }
+                                Err(reason) => {
+                                    flush_pipelined!();
+                                    read_buf.advance(total_consumed);
+                                    let err_body = format!("{{\"error\":\"{reason}\"}}").into_bytes();
+                                    write_response(
+                                        &mut write_buf,
+                                        &HttpResponse::simple(401, CT_JSON, err_body),
+                                        &date_cache,
+                                        is_head,
+                                        true,
+                                        if has_native_mw { Some(&middlewares) } else { None },
+                                        if has_native_mw { Some(&mw_meta) } else { None },
+                                        alt_svc,
+                                    );
+                                    close_after = true;
+                                    break;
+                                }
+                            }
+                        }
+
                         flush_pipelined!();
                         if !write_buf.is_empty() {
                             if stream.write_all(&write_buf).await.is_err() {
@@ -944,6 +1009,12 @@ pub async fn handle_http1_connection<S, D>(
                             &base64::engine::general_purpose::STANDARD,
                             ws_match.params.as_bytes(),
                         );
+                        let negotiated_proto =
+                            ws_cfg.select_subprotocol(mw_meta.ws_protocol.as_deref());
+                        let jwt_val: serde_json::Value = jwt_payload
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice(b).ok())
+                            .unwrap_or(serde_json::Value::Null);
                         let meta_json = serde_json::json!({
                             "path": path_str,
                             "query": raw_query_slice.and_then(|q| std::str::from_utf8(q).ok()).unwrap_or(""),
@@ -951,20 +1022,21 @@ pub async fn handle_http1_connection<S, D>(
                             "ip": peer_ip,
                             "paramCount": ws_match.params.count(),
                             "paramsB64": params_b64,
+                            "protocol": negotiated_proto,
+                            "jwt": jwt_val,
                         })
                         .to_string();
                         let ws_key_owned = ws_key.clone();
-                        let ws_proto_owned = mw_meta.ws_protocol.clone();
-                        let ws_route_id = ws_match.entry.id;
                         read_buf.advance(total_consumed);
                         let leftover = read_buf.split().to_vec();
                         let ws_io = crate::h2_h3::PrefixedStream::new(leftover, stream);
                         upgrade_and_serve_websocket(
                             ws_io,
                             &ws_key_owned,
-                            ws_proto_owned.as_deref(),
+                            negotiated_proto.as_deref(),
                             ws_route_id,
                             meta_json,
+                            ws_cfg,
                             Arc::clone(hub),
                             shutdown,
                         )
@@ -978,7 +1050,7 @@ pub async fn handle_http1_connection<S, D>(
 
             // Native Rust Static File Serving (zero JS/V8 wakeup!)
             if matched.is_none() && has_static {
-                if let Some(static_resp) = middlewares.static_files.try_serve(
+                if let Some(mut static_resp) = middlewares.static_files.try_serve(
                     method_idx,
                     path_str,
                     mw_meta.if_none_match.as_deref(),
@@ -988,16 +1060,41 @@ pub async fn handle_http1_connection<S, D>(
                 ) {
                     flush_pipelined!();
                     read_buf.advance(total_consumed);
-                    write_response(
-                        &mut write_buf,
-                        &static_resp,
-                        &date_cache,
-                        is_head,
-                        conn_close,
-                        if has_native_mw { Some(&middlewares) } else { None },
-                        if has_native_mw { Some(&mw_meta) } else { None },
-                        alt_svc,
-                    );
+                    if let Some(stream_rx) = static_resp.stream_rx.take() {
+                        if !write_buf.is_empty() {
+                            if stream.write_all(&write_buf).await.is_err() {
+                                return;
+                            }
+                            write_buf.clear();
+                        }
+                        if write_stream_response(
+                            &mut stream,
+                            &static_resp,
+                            stream_rx,
+                            &date_cache,
+                            is_head,
+                            conn_close,
+                            if has_native_mw { Some(&middlewares) } else { None },
+                            if has_native_mw { Some(&mw_meta) } else { None },
+                            alt_svc,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    } else {
+                        write_response(
+                            &mut write_buf,
+                            &static_resp,
+                            &date_cache,
+                            is_head,
+                            conn_close,
+                            if has_native_mw { Some(&middlewares) } else { None },
+                            if has_native_mw { Some(&mw_meta) } else { None },
+                            alt_svc,
+                        );
+                    }
                     if conn_close {
                         close_after = true;
                         break;
@@ -1153,16 +1250,45 @@ pub async fn handle_http1_connection<S, D>(
                         pipe_waiters.push((resp_rx, is_head, conn_close, mw_meta));
                         flush_pipelined!();
                     } else {
-                        // Non-pipelined fast path: zero Vec overhead
+                        // Non-pipelined fast path: zero Vec overhead; also detects client EOF/disconnect!
                         dispatcher.enqueue(pending);
 
-                        let mut response = match resp_rx.await {
+                        let mut resp_rx = resp_rx;
+                        let mut response = match resp_rx.try_recv() {
                             Ok(r) => r,
-                            Err(_) => HttpResponse::simple_slice(
-                                500,
-                                CT_JSON,
-                                b"{\"error\":\"Internal Server Error\"}",
-                            ),
+                            Err(oneshot::error::TryRecvError::Closed) => {
+                                HttpResponse::simple_slice(
+                                    500,
+                                    CT_JSON,
+                                    b"{\"error\":\"Internal Server Error\"}",
+                                )
+                            }
+                            Err(oneshot::error::TryRecvError::Empty) => loop {
+                                tokio::select! {
+                                    biased;
+                                    res = &mut resp_rx => {
+                                        break match res {
+                                            Ok(r) => r,
+                                            Err(_) => HttpResponse::simple_slice(
+                                                500,
+                                                CT_JSON,
+                                                b"{\"error\":\"Internal Server Error\"}",
+                                            ),
+                                        };
+                                    }
+                                    read_res = stream.read_buf(&mut read_buf) => {
+                                        match read_res {
+                                            Ok(0) | Err(_) => {
+                                                // Client closed connection mid-request: drop resp_rx so c.signal aborts!
+                                                return;
+                                            }
+                                            Ok(_) => {
+                                                // Client sent pipelined bytes; keep waiting for current response
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                         };
 
                         if let Some(stream_rx) = response.stream_rx.take() {
@@ -1564,6 +1690,21 @@ fn status_line(status: u16) -> Option<&'static [u8]> {
         500 => b"HTTP/1.1 500 Internal Server Error\r\n",
         502 => b"HTTP/1.1 502 Bad Gateway\r\n",
         503 => b"HTTP/1.1 503 Service Unavailable\r\n",
+        504 => b"HTTP/1.1 504 Gateway Timeout\r\n",
         _ => return None,
     })
+}
+
+/// Extracts `token=<val>` from a raw URL query byte slice (used for browser WebSocket JWT auth).
+#[inline]
+fn extract_query_token(query: Option<&[u8]>) -> Option<&[u8]> {
+    let q = query?;
+    for part in q.split(|&b| b == b'&') {
+        if let Some(val) = part.strip_prefix(b"token=") {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }

@@ -20,7 +20,15 @@ import {
   type SpawnedWorker,
 } from './cluster.js';
 import { createEmptyObject, RppContext } from './context.js';
+import { normalizeJwtKey } from '../jwt/index.js';
 import { generateOpenApiDocument, renderDocsHtml } from '../openapi/index.js';
+import {
+  createBasicAuthMiddleware,
+  createCsrfMiddleware,
+  createEtagMiddleware,
+  createLoggerMiddleware,
+  createTimeoutMiddleware,
+} from './middlewares.js';
 import {
   compileInMemoryMatcher,
   resolveClientIp,
@@ -63,11 +71,15 @@ import {
   HttpError,
   METHOD_NAMES,
   RESPONSE_BRAND,
+  type BasicAuthOptions,
+  type CloseOptions,
   type CompressionOptions,
   type Context,
   type CorsMiddlewareOptions,
+  type CsrfOptions,
   type DocsOptions,
   type ErrorHandler,
+  type EtagOptions,
   type ExtractPathParams,
   type Http3RequestOptions,
   type Http3Response,
@@ -77,8 +89,10 @@ import {
   type InferSchemaOr,
   type JoinPath,
   type JwtMiddlewareOptions,
+  type LifecycleHook,
   type ListenAddress,
   type ListenOptions,
+  type LoggerOptions,
   type Middleware,
   type NotFoundHandler,
   type OpenApiOptions,
@@ -91,6 +105,7 @@ import {
   type ServerOptions,
   type StaticOptions,
   type StreamWriter,
+  type TimeoutOptions,
   type TypedResponse,
   type UnwrapResponse,
   type WebSocketConnection,
@@ -450,6 +465,8 @@ export class Rpp<
   private jwtAuthConfigJson: string | null = null;
   private errorHandler: ErrorHandler<TVariables> | null = null;
   private notFoundHandler: NotFoundHandler<TVariables> | null = null;
+  private readonly readyHooks: LifecycleHook[] = [];
+  private readonly closeHooks: LifecycleHook[] = [];
   private nativeServer: NativeServerInstance | null = null;
   private clusterWorkers: Worker[] = [];
   private denoWakeTimer: ReturnType<typeof setInterval> | null = null;
@@ -694,12 +711,14 @@ export class Rpp<
   }
 
   /**
-   * Enables native Rust JWT authentication middleware (HS256/HS384/HS512).
+   * Enables native Rust JWT authentication middleware (HS256/384/512, RS256/384/512, ES256/384, EdDSA).
    * Invalid/missing tokens are rejected with `401` directly in Rust; verified claims are exposed on `c.jwt`.
    */
   jwt(options: JwtMiddlewareOptions): this {
+    const publicKey = 'publicKey' in options ? normalizeJwtKey(options.publicKey) : undefined;
     this.jwtAuthConfigJson = JSON.stringify({
-      secret: options.secret,
+      secret: 'secret' in options ? options.secret : undefined,
+      public_key: publicKey ?? undefined,
       alg: options.alg ?? 'HS256',
       iss: options.iss,
       aud: options.aud,
@@ -708,6 +727,43 @@ export class Rpp<
       exclude: options.exclude ? [...options.exclude] : [],
       optional: options.optional ?? false,
     });
+    return this;
+  }
+
+  /** Enables structured request logging middleware (`pretty` or `json` format). */
+  logger(options?: LoggerOptions): this {
+    return this.use(createLoggerMiddleware(options));
+  }
+
+  /** Enables automatic `ETag` + `If-None-Match` -> `304 Not Modified` middleware on GET/HEAD routes. */
+  etag(options?: EtagOptions): this {
+    return this.use(createEtagMiddleware(options));
+  }
+
+  /** Enables CSRF protection (`Origin` / `Sec-Fetch-Site`) on state-changing HTTP methods. */
+  csrf(options?: CsrfOptions): this {
+    return this.use(createCsrfMiddleware(options));
+  }
+
+  /** Enables HTTP Basic Authentication with constant-time credential verification. */
+  basicAuth(options: BasicAuthOptions): this {
+    return this.use(createBasicAuthMiddleware(options));
+  }
+
+  /** Enforces a request timeout in milliseconds; aborts `c.signal` and responds with `504` on expiry. */
+  timeout(ms: number, options?: TimeoutOptions): this {
+    return this.use(createTimeoutMiddleware(ms, options));
+  }
+
+  /** Registers a lifecycle hook invoked right after the server begins listening. */
+  onReady(hook: LifecycleHook): this {
+    this.readyHooks.push(hook);
+    return this;
+  }
+
+  /** Registers a lifecycle hook invoked during graceful shutdown (`app.close()`). */
+  onClose(hook: LifecycleHook): this {
+    this.closeHooks.push(hook);
     return this;
   }
 
@@ -746,6 +802,8 @@ export class Rpp<
     child.jwtAuthConfigJson = this.jwtAuthConfigJson;
     child.errorHandler = this.errorHandler;
     child.notFoundHandler = this.notFoundHandler;
+    for (const h of this.readyHooks) child.readyHooks.push(h);
+    for (const h of this.closeHooks) child.closeHooks.push(h);
     return child;
   }
 
@@ -800,6 +858,8 @@ export class Rpp<
       const joinedPath = joinRoutePaths(prefix, r.pattern);
       this.registerInternal(r.method, joinedPath, undefined, r.handler, r);
     }
+    for (const h of subApp.readyHooks) this.readyHooks.push(h);
+    for (const h of subApp.closeHooks) this.closeHooks.push(h);
     return this as any;
   }
 
@@ -1453,7 +1513,20 @@ export class Rpp<
     if (this.wsRoutes.length > 0) {
       const wsRoutes = this.wsRoutes;
       for (const wr of wsRoutes) {
-        native.addWsRoute(wr.pattern, wr.id);
+        const h = wr.handlers;
+        const cfgJson =
+          h.maxPayloadBytes !== undefined ||
+          h.maxBackpressure !== undefined ||
+          h.protocols !== undefined ||
+          h.requireJwt !== undefined
+            ? JSON.stringify({
+                max_payload_bytes: h.maxPayloadBytes,
+                max_backpressure_msgs: h.maxBackpressure,
+                protocols: h.protocols ? [...h.protocols] : undefined,
+                require_jwt: h.requireJwt === true,
+              })
+            : null;
+        native.addWsRoute(wr.pattern, wr.id, cfgJson);
       }
       const activeSockets = new Map<number, WebSocketConnection<any, any>>();
       native.setWsCallback((eventType, wsId, routeId, payloadOrCode, metaOrReason) => {
@@ -1487,6 +1560,11 @@ export class Rpp<
             query,
             headers,
             ip: resolveClientIp(rawIp, headers, trustProxy),
+            protocol: typeof meta.protocol === 'string' ? meta.protocol : undefined,
+            jwt:
+              meta.jwt && typeof meta.jwt === 'object'
+                ? (meta.jwt as Record<string, unknown>)
+                : undefined,
             data: {},
             send(data: string | Uint8Array | ArrayBuffer): boolean {
               if (typeof data === 'string') {
@@ -1637,6 +1715,26 @@ export class Rpp<
     const middlewareEntries = this.middlewareEntries;
     const errorHandler = this.errorHandler;
     const notFoundHandler = this.notFoundHandler;
+    const abortWatchers = new Map<number, RppContext>();
+
+    const attachAbortWatcher = (ctx: RppContext, reqId: number): void => {
+      ctx._onWatchAbort = () => {
+        abortWatchers.set(reqId, ctx);
+        queueMicrotask(() => {
+          if (abortWatchers.has(reqId)) {
+            if (!native.watchAbort(reqId)) {
+              abortWatchers.delete(reqId);
+            }
+          }
+        });
+      };
+    };
+
+    const cleanupAbortWatcher = (reqId: number): void => {
+      if (abortWatchers.size > 0) {
+        abortWatchers.delete(reqId);
+      }
+    };
 
     let resByteCursor = 0;
 
@@ -1887,6 +1985,7 @@ export class Rpp<
       const markClosed = () => {
         if (closed) return;
         closed = true;
+        cleanupAbortWatcher(reqId);
         native.streamEnd(reqId);
         for (const cb of abortCbs) {
           try {
@@ -1952,6 +2051,7 @@ export class Rpp<
         startNativeStream(reqId, ctx);
         return;
       }
+      cleanupAbortWatcher(reqId);
       const out = serializeResult(result, ctx, stringify, defaultStatus);
       const bodyPayload =
         typeof out.body === 'string'
@@ -2020,6 +2120,7 @@ export class Rpp<
     };
 
     const handleRouteErrorAsync = (reqId: number, err: unknown, ctx: RppContext): void => {
+      cleanupAbortWatcher(reqId);
       if (err instanceof SchemaError) {
         native.respondAsync(reqId, 400, CT_JSON, formatIssuesJson(err.issues), null);
         return;
@@ -2109,6 +2210,7 @@ export class Rpp<
           const hLen = reqMeta[base + 10]!;
           const headers = hLen > 0 ? parsePackedHeaders(readReqUtf8(hOff, hOff + hLen)) : EMPTY_OBJ;
           const ctx = new RppContext(method, path, EMPTY_OBJ, query, headers, undefined);
+          attachAbortWatcher(ctx, reqId);
           try {
             const nfFn = notFoundHandler
               ? (c: RppContext) => notFoundHandler(c)
@@ -2521,6 +2623,7 @@ export class Rpp<
                   jwtClaims,
                   clientIp,
                 );
+                attachAbortWatcher(ctx, reqId);
                 try {
                   const res = hasRouteMw
                     ? runWithMiddleware(routeMws, ctx, route.handler)
@@ -2599,6 +2702,7 @@ export class Rpp<
             clientIp,
           );
         }
+        attachAbortWatcher(ctx, reqId);
         try {
           const result = hasRouteMw
             ? runWithMiddleware(routeMws, ctx, route.handler)
@@ -2651,9 +2755,11 @@ export class Rpp<
               (err) => handleRouteErrorAsync(reqId, err, ctx),
             );
           } else {
+            cleanupAbortWatcher(reqId);
             writeSerializedSync(i, reqId, result, ctx, route.stringify, route.defaultStatus);
           }
         } catch (err) {
+          cleanupAbortWatcher(reqId);
           if (ctx === pooledCtx) pooledCtx = null;
           handleRouteErrorSync(i, reqId, err, ctx);
         }
@@ -2695,6 +2801,14 @@ export class Rpp<
       reusePort,
       protocolConfigJson,
     );
+
+    native.setAbortCallback((reqId: number) => {
+      const ctx = abortWatchers.get(reqId);
+      if (ctx) {
+        abortWatchers.delete(reqId);
+        ctx._abort(new Error('Client disconnected'));
+      }
+    });
 
     this.nativeServer = native;
     this.listening = true;
@@ -2763,10 +2877,30 @@ export class Rpp<
       protocols,
       ...(listenInfo.certPem ? { certPem: listenInfo.certPem } : {}),
     };
+    for (const hook of this.readyHooks) {
+      await hook();
+    }
     return addr;
   }
 
-  async close(): Promise<void> {
+  /**
+   * Gracefully shuts down the server:
+   * 1. Stops accepting new TCP/UDP connections, sends HTTP/2 & HTTP/3 GOAWAY, and closes WebSockets with `1001`.
+   * 2. Waits up to `timeoutMs` (default `5000`) for in-flight HTTP requests and streams to finish.
+   * 3. Runs `onClose()` hooks and releases native resources.
+   */
+  async close(options: CloseOptions = {}): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? 5000;
+    if (this.nativeServer && timeoutMs > 0) {
+      this.nativeServer.beginShutdown();
+      const deadline = Date.now() + timeoutMs;
+      while (this.nativeServer.inFlightCount() > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    for (const hook of this.closeHooks) {
+      await hook();
+    }
     if (this.clusterWorkers.length > 0) {
       const workers = this.clusterWorkers;
       this.clusterWorkers = [];
@@ -3146,6 +3280,14 @@ export class Rpp<
       undefined,
       clientIp,
     );
+    const reqSignal = init?.signal ?? req.signal;
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        ctx._abort(reqSignal.reason);
+      } else {
+        reqSignal.addEventListener('abort', () => ctx._abort(reqSignal.reason), { once: true });
+      }
+    }
     const mws: Middleware<any>[] = [];
     for (const entry of this.middlewareEntries) {
       if (matchesMiddlewareScope(entry.prefix, matchedRoute.pattern)) {

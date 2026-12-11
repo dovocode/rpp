@@ -23,7 +23,7 @@ use crate::middleware::{
 };
 use crate::router::AppRouter;
 use crate::tls::{build_tls_bundle, ensure_crypto_provider};
-use crate::ws::{call_js_ws_events, ws_tsfn_finalize, WsHub, WsOutMsg};
+use crate::ws::{call_js_ws_events, ws_tsfn_finalize, WsHub, WsOutMsg, WsRouteConfig};
 use bytes::Buf;
 use napi::bindgen_prelude::*;
 use napi::{sys, Env, JsBuffer, JsFunction, NapiRaw};
@@ -69,6 +69,7 @@ struct QueueState {
 struct BridgeState {
     queue: Mutex<QueueState>,
     tsfn: AtomicPtr<c_void>,
+    abort_tsfn: AtomicPtr<c_void>,
     buffers: OnceLock<SharedBuffers>,
     buffer_refs: Mutex<Vec<sys::napi_ref>>,
     /// Reusable JS-main-thread batch scratchpads (accessed ONLY inside `call_js_batch`).
@@ -77,6 +78,9 @@ struct BridgeState {
     async_pending: Mutex<HashMap<u32, ResponseSink>>,
     active_streams: Mutex<HashMap<u32, mpsc::UnboundedSender<Option<Vec<u8>>>>>,
     overflow_bodies: Mutex<HashMap<u32, Vec<u8>>>,
+    abort_watchers: Mutex<Vec<u32>>,
+    has_abort_watchers: AtomicBool,
+    abort_notify: Notify,
     rewake: Notify,
     next_req_id: AtomicU32,
     closed: AtomicBool,
@@ -479,6 +483,46 @@ unsafe extern "C" fn tsfn_finalize(
     }
 }
 
+unsafe extern "C" fn call_js_abort(
+    raw_env: sys::napi_env,
+    js_cb: sys::napi_value,
+    _context: *mut c_void,
+    data: *mut c_void,
+) {
+    if raw_env.is_null() || js_cb.is_null() {
+        return;
+    }
+    let req_id = data as usize as u32;
+    let mut scope: sys::napi_handle_scope = ptr::null_mut();
+    sys::napi_open_handle_scope(raw_env, &mut scope);
+
+    let mut js_undef = ptr::null_mut();
+    sys::napi_get_undefined(raw_env, &mut js_undef);
+    let mut js_req_id = ptr::null_mut();
+    sys::napi_create_uint32(raw_env, req_id, &mut js_req_id);
+    let args = [js_req_id];
+    let mut js_res = ptr::null_mut();
+    let status = sys::napi_call_function(
+        raw_env,
+        js_undef,
+        js_cb,
+        1,
+        args.as_ptr(),
+        &mut js_res,
+    );
+    if status != sys::Status::napi_ok {
+        let mut is_exc = false;
+        sys::napi_is_exception_pending(raw_env, &mut is_exc);
+        if is_exc {
+            let mut exc = ptr::null_mut();
+            sys::napi_get_and_clear_last_exception(raw_env, &mut exc);
+        }
+    }
+    if !scope.is_null() {
+        sys::napi_close_handle_scope(raw_env, scope);
+    }
+}
+
 #[napi(object)]
 pub struct ListenInfo {
     pub host: String,
@@ -532,9 +576,33 @@ impl NativeJwt {
         Ok(Self { engine })
     }
 
+    #[napi(factory)]
+    pub fn asymmetric(
+        alg: String,
+        private_key: Option<String>,
+        public_key: Option<String>,
+        iss: Option<String>,
+        aud: Option<String>,
+        clock_tolerance: Option<u32>,
+    ) -> Result<Self> {
+        let parsed_alg = JwtAlg::parse(Some(alg.as_str())).map_err(Error::from_reason)?;
+        let engine = JwtEngine::new_asymmetric(
+            parsed_alg,
+            private_key.as_deref(),
+            public_key.as_deref(),
+            iss,
+            aud,
+            clock_tolerance.unwrap_or(0) as u64,
+        )
+        .map_err(Error::from_reason)?;
+        Ok(Self { engine })
+    }
+
     #[napi]
-    pub fn sign_json(&self, payload_json: String) -> String {
-        self.engine.sign_json(payload_json.as_bytes())
+    pub fn sign_json(&self, payload_json: String) -> Result<String> {
+        self.engine
+            .sign_json(payload_json.as_bytes())
+            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -558,7 +626,9 @@ pub fn jwt_sign_hs(payload_json: String, secret: String, alg: Option<String>) ->
     let parsed_alg = JwtAlg::parse(alg.as_deref()).map_err(Error::from_reason)?;
     let engine = JwtEngine::new(secret.as_bytes(), parsed_alg, None, None, 0)
         .map_err(Error::from_reason)?;
-    Ok(engine.sign_json(payload_json.as_bytes()))
+    engine
+        .sign_json(payload_json.as_bytes())
+        .map_err(Error::from_reason)
 }
 
 #[napi]
@@ -586,6 +656,45 @@ pub fn jwt_verify_hs(
 }
 
 #[napi]
+pub fn jwt_sign_asymmetric(
+    payload_json: String,
+    private_key: String,
+    alg: String,
+) -> Result<String> {
+    let parsed_alg = JwtAlg::parse(Some(alg.as_str())).map_err(Error::from_reason)?;
+    let engine = JwtEngine::new_asymmetric(parsed_alg, Some(&private_key), None, None, None, 0)
+        .map_err(Error::from_reason)?;
+    engine
+        .sign_json(payload_json.as_bytes())
+        .map_err(Error::from_reason)
+}
+
+#[napi]
+pub fn jwt_verify_asymmetric(
+    token: String,
+    public_key: String,
+    alg: String,
+    iss: Option<String>,
+    aud: Option<String>,
+    clock_tolerance: Option<u32>,
+) -> Result<String> {
+    let parsed_alg = JwtAlg::parse(Some(alg.as_str())).map_err(Error::from_reason)?;
+    let engine = JwtEngine::new_asymmetric(
+        parsed_alg,
+        None,
+        Some(&public_key),
+        iss,
+        aud,
+        clock_tolerance.unwrap_or(0) as u64,
+    )
+    .map_err(Error::from_reason)?;
+    let bytes = engine
+        .verify_bytes(token.as_bytes())
+        .map_err(Error::from_reason)?;
+    String::from_utf8(bytes).map_err(|_| Error::from_reason("Invalid UTF-8 in JWT payload"))
+}
+
+#[napi]
 pub fn sign_cookie(value: String, secret: String) -> Result<String> {
     sign_cookie_value(&value, secret.as_bytes()).map_err(Error::from_reason)
 }
@@ -600,6 +709,7 @@ pub struct NativeServer {
     router: Option<AppRouter>,
     ws_router: Option<AppRouter>,
     ws_has_routes: bool,
+    ws_route_configs: Vec<(u32, WsRouteConfig)>,
     ws_hub: Option<Arc<WsHub>>,
     middlewares: Option<NativeMiddlewareStack>,
     bridge: Option<Arc<BridgeState>>,
@@ -618,6 +728,7 @@ impl NativeServer {
             router: Some(AppRouter::new()),
             ws_router: Some(AppRouter::new()),
             ws_has_routes: false,
+            ws_route_configs: Vec::new(),
             ws_hub: None,
             middlewares: Some(NativeMiddlewareStack::default()),
             bridge: None,
@@ -706,7 +817,12 @@ impl NativeServer {
     }
 
     #[napi]
-    pub fn add_ws_route(&mut self, pattern: String, route_id: u32) -> Result<()> {
+    pub fn add_ws_route(
+        &mut self,
+        pattern: String,
+        route_id: u32,
+        config_json: Option<String>,
+    ) -> Result<()> {
         let ws_router = self
             .ws_router
             .as_mut()
@@ -714,6 +830,16 @@ impl NativeServer {
         ws_router
             .add_route("GET", &pattern, route_id, 0, None)
             .map_err(Error::from_reason)?;
+        let cfg = match config_json.as_deref() {
+            Some(raw) if !raw.is_empty() => {
+                WsRouteConfig::from_json(raw).map_err(Error::from_reason)?
+            }
+            _ => WsRouteConfig::default(),
+        };
+        if let Some(ref hub) = self.ws_hub {
+            hub.set_route_config(route_id, cfg.clone());
+        }
+        self.ws_route_configs.push((route_id, cfg));
         self.ws_has_routes = true;
         Ok(())
     }
@@ -721,6 +847,9 @@ impl NativeServer {
     #[napi]
     pub fn set_ws_callback(&mut self, env: Env, ws_callback: JsFunction) -> Result<()> {
         let hub = WsHub::new();
+        for (route_id, cfg) in &self.ws_route_configs {
+            hub.set_route_config(*route_id, cfg.clone());
+        }
         let raw_env = env.raw();
         let context_ptr = Arc::into_raw(Arc::clone(&hub)) as *mut c_void;
         let mut resource_name = ptr::null_mut();
@@ -934,6 +1063,7 @@ impl NativeServer {
                 closed: false,
             }),
             tsfn: AtomicPtr::new(ptr::null_mut()),
+            abort_tsfn: AtomicPtr::new(ptr::null_mut()),
             buffers: buffers_cell,
             buffer_refs: Mutex::new(refs),
             local_batch: UnsafeCell::new(Vec::with_capacity(128)),
@@ -941,6 +1071,9 @@ impl NativeServer {
             async_pending: Mutex::new(HashMap::new()),
             active_streams: Mutex::new(HashMap::new()),
             overflow_bodies: Mutex::new(HashMap::new()),
+            abort_watchers: Mutex::new(Vec::new()),
+            has_abort_watchers: AtomicBool::new(false),
+            abort_notify: Notify::new(),
             rewake: Notify::new(),
             next_req_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
@@ -1044,31 +1177,86 @@ impl NativeServer {
         });
 
         let rewake_bridge = Arc::clone(&bridge);
-        let mut rewake_shutdown = shutdown_rx.clone();
         runtime.spawn(async move {
             loop {
-                tokio::select! {
-                    _ = rewake_bridge.rewake.notified() => {
-                        if rewake_bridge.closed.load(Ordering::Acquire) {
-                            break;
+                rewake_bridge.rewake.notified().await;
+                if rewake_bridge.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let raw_tsfn = rewake_bridge.tsfn.load(Ordering::Acquire)
+                    as sys::napi_threadsafe_function;
+                if !raw_tsfn.is_null() {
+                    unsafe {
+                        sys::napi_call_threadsafe_function(
+                            raw_tsfn,
+                            ptr::null_mut(),
+                            sys::ThreadsafeFunctionCallMode::nonblocking,
+                        );
+                    }
+                }
+            }
+        });
+
+        // Lazy single-task client-disconnect abort watcher (sleeps with zero overhead when unused)
+        let abort_bridge = Arc::clone(&bridge);
+        runtime.spawn(async move {
+            loop {
+                if !abort_bridge.has_abort_watchers.load(Ordering::Acquire) {
+                    abort_bridge.abort_notify.notified().await;
+                }
+                if abort_bridge.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut aborted = Vec::new();
+                {
+                    let mut watchers = abort_bridge.abort_watchers.lock();
+                    if watchers.is_empty() {
+                        abort_bridge.has_abort_watchers.store(false, Ordering::Release);
+                        continue;
+                    }
+                    let mut pending = abort_bridge.async_pending.lock();
+                    let mut streams = abort_bridge.active_streams.lock();
+                    watchers.retain(|&req_id| {
+                        if let Some(sink) = pending.get(&req_id) {
+                            if sink.is_closed() {
+                                pending.remove(&req_id);
+                                aborted.push(req_id);
+                                return false;
+                            }
+                            return true;
                         }
-                        let raw_tsfn = rewake_bridge.tsfn.load(Ordering::Acquire)
-                            as sys::napi_threadsafe_function;
-                        if !raw_tsfn.is_null() {
+                        if let Some(stx) = streams.get(&req_id) {
+                            if stx.is_closed() {
+                                streams.remove(&req_id);
+                                aborted.push(req_id);
+                                return false;
+                            }
+                            return true;
+                        }
+                        // Already finished normally
+                        false
+                    });
+                    if watchers.is_empty() {
+                        abort_bridge.has_abort_watchers.store(false, Ordering::Release);
+                    }
+                }
+                if !aborted.is_empty() {
+                    let raw_abort = abort_bridge.abort_tsfn.load(Ordering::Acquire)
+                        as sys::napi_threadsafe_function;
+                    if !raw_abort.is_null() {
+                        for req_id in aborted {
                             unsafe {
                                 sys::napi_call_threadsafe_function(
-                                    raw_tsfn,
-                                    ptr::null_mut(),
+                                    raw_abort,
+                                    req_id as usize as *mut c_void,
                                     sys::ThreadsafeFunctionCallMode::nonblocking,
                                 );
                             }
                         }
                     }
-                    _ = rewake_shutdown.changed() => {
-                        if *rewake_shutdown.borrow() {
-                            break;
-                        }
-                    }
+                }
+                if abort_bridge.has_abort_watchers.load(Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }
         });
@@ -1170,6 +1358,13 @@ impl NativeServer {
         let Some(ref bridge) = self.bridge else {
             return;
         };
+        if bridge.has_abort_watchers.load(Ordering::Relaxed) {
+            let mut watchers = bridge.abort_watchers.lock();
+            watchers.retain(|&id| id != req_id);
+            if watchers.is_empty() {
+                bridge.has_abort_watchers.store(false, Ordering::Release);
+            }
+        }
         let tx = bridge.async_pending.lock().remove(&req_id);
         let Some(tx) = tx else {
             return;
@@ -1237,9 +1432,137 @@ impl NativeServer {
         let Some(ref bridge) = self.bridge else {
             return;
         };
+        if bridge.has_abort_watchers.load(Ordering::Relaxed) {
+            let mut watchers = bridge.abort_watchers.lock();
+            watchers.retain(|&id| id != req_id);
+            if watchers.is_empty() {
+                bridge.has_abort_watchers.store(false, Ordering::Release);
+            }
+        }
         if let Some(stx) = bridge.active_streams.lock().remove(&req_id) {
             let _ = stx.send(None);
         }
+    }
+
+    #[napi]
+    pub fn set_abort_callback(&mut self, env: Env, abort_callback: JsFunction) -> Result<()> {
+        let bridge = self
+            .bridge
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Server not started"))?;
+        let raw_env = env.raw();
+        let mut resource_name = ptr::null_mut();
+        let name_bytes = b"rpp_abort_dispatch";
+        unsafe {
+            sys::napi_create_string_utf8(
+                raw_env,
+                name_bytes.as_ptr() as *const std::ffi::c_char,
+                name_bytes.len(),
+                &mut resource_name,
+            );
+        }
+        let mut raw_tsfn: sys::napi_threadsafe_function = ptr::null_mut();
+        let status = unsafe {
+            sys::napi_create_threadsafe_function(
+                raw_env,
+                abort_callback.raw(),
+                ptr::null_mut(),
+                resource_name,
+                0,
+                1,
+                ptr::null_mut(),
+                None,
+                ptr::null_mut(),
+                Some(call_js_abort),
+                &mut raw_tsfn,
+            )
+        };
+        if status != sys::Status::napi_ok {
+            return Err(Error::from_reason("Failed to create abort callback TSFN"));
+        }
+        let prev = bridge
+            .abort_tsfn
+            .swap(raw_tsfn as *mut c_void, Ordering::AcqRel)
+            as sys::napi_threadsafe_function;
+        if !prev.is_null() {
+            unsafe {
+                sys::napi_release_threadsafe_function(
+                    prev,
+                    sys::ThreadsafeFunctionReleaseMode::abort,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[napi]
+    pub fn watch_abort(&self, req_id: u32) -> bool {
+        let Some(ref bridge) = self.bridge else {
+            return false;
+        };
+        let mut already_closed = false;
+        let is_active = {
+            let pending = bridge.async_pending.lock();
+            if let Some(sink) = pending.get(&req_id) {
+                already_closed = sink.is_closed();
+                true
+            } else {
+                let streams = bridge.active_streams.lock();
+                if let Some(stx) = streams.get(&req_id) {
+                    already_closed = stx.is_closed();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !is_active {
+            return false;
+        }
+        if already_closed {
+            let raw_abort = bridge.abort_tsfn.load(Ordering::Acquire)
+                as sys::napi_threadsafe_function;
+            if !raw_abort.is_null() {
+                unsafe {
+                    sys::napi_call_threadsafe_function(
+                        raw_abort,
+                        req_id as usize as *mut c_void,
+                        sys::ThreadsafeFunctionCallMode::nonblocking,
+                    );
+                }
+            }
+            return true;
+        }
+        {
+            let mut watchers = bridge.abort_watchers.lock();
+            if !watchers.contains(&req_id) {
+                watchers.push(req_id);
+            }
+            bridge.has_abort_watchers.store(true, Ordering::Release);
+        }
+        bridge.abort_notify.notify_one();
+        true
+    }
+
+    /// Begins graceful draining: stops accepting new TCP/UDP connections, sends H2/H3 GOAWAY,
+    /// and notifies WebSockets with Close(1001), while keeping in-flight HTTP requests alive.
+    #[napi]
+    pub fn begin_shutdown(&mut self) {
+        if let Some(ref tx) = self.shutdown_tx {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Number of currently in-flight JS requests and active HTTP streams.
+    #[napi]
+    pub fn in_flight_count(&self) -> u32 {
+        let Some(ref bridge) = self.bridge else {
+            return 0;
+        };
+        let queued = bridge.queue.lock().items.len();
+        let pending = bridge.async_pending.lock().len();
+        let streams = bridge.active_streams.lock().len();
+        (queued + pending + streams) as u32
     }
 
     #[napi]
@@ -1334,6 +1657,8 @@ impl NativeServer {
         }
         if let Some(bridge) = self.bridge.take() {
             bridge.closed.store(true, Ordering::Release);
+            bridge.rewake.notify_one();
+            bridge.abort_notify.notify_one();
             {
                 let mut q = bridge.queue.lock();
                 q.closed = true;
@@ -1342,6 +1667,8 @@ impl NativeServer {
             bridge.async_pending.lock().clear();
             bridge.active_streams.lock().clear();
             bridge.overflow_bodies.lock().clear();
+            bridge.abort_watchers.lock().clear();
+            bridge.has_abort_watchers.store(false, Ordering::Release);
 
             let raw_tsfn = bridge.tsfn.swap(ptr::null_mut(), Ordering::AcqRel)
                 as sys::napi_threadsafe_function;
@@ -1349,6 +1676,17 @@ impl NativeServer {
                 unsafe {
                     sys::napi_release_threadsafe_function(
                         raw_tsfn,
+                        sys::ThreadsafeFunctionReleaseMode::abort,
+                    );
+                }
+            }
+
+            let raw_abort = bridge.abort_tsfn.swap(ptr::null_mut(), Ordering::AcqRel)
+                as sys::napi_threadsafe_function;
+            if !raw_abort.is_null() {
+                unsafe {
+                    sys::napi_release_threadsafe_function(
+                        raw_abort,
                         sys::ThreadsafeFunctionReleaseMode::abort,
                     );
                 }

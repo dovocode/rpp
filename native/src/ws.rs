@@ -5,6 +5,7 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use napi::sys;
 use parking_lot::Mutex;
+use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -13,7 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Message, Role};
+use tokio_tungstenite::tungstenite::protocol::{
+    frame::coding::CloseCode, CloseFrame, Message, Role, WebSocketConfig,
+};
 use tokio_tungstenite::WebSocketStream;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -22,6 +25,76 @@ pub const WS_EVENT_OPEN: u32 = 0;
 pub const WS_EVENT_TEXT: u32 = 1;
 pub const WS_EVENT_BINARY: u32 = 2;
 pub const WS_EVENT_CLOSE: u32 = 3;
+
+const DEFAULT_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_BACKPRESSURE_MSGS: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct WsRouteConfig {
+    pub max_payload_bytes: usize,
+    pub max_backpressure_msgs: usize,
+    pub protocols: Vec<String>,
+    pub require_jwt: bool,
+}
+
+impl Default for WsRouteConfig {
+    fn default() -> Self {
+        Self {
+            max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_backpressure_msgs: DEFAULT_MAX_BACKPRESSURE_MSGS,
+            protocols: Vec::new(),
+            require_jwt: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WsRouteConfigJson {
+    pub max_payload_bytes: Option<usize>,
+    pub max_backpressure_msgs: Option<usize>,
+    pub protocols: Option<Vec<String>>,
+    pub require_jwt: Option<bool>,
+}
+
+impl WsRouteConfig {
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let parsed: WsRouteConfigJson =
+            serde_json::from_str(raw).map_err(|e| format!("Invalid WebSocket route config: {e}"))?;
+        Ok(Self {
+            max_payload_bytes: parsed
+                .max_payload_bytes
+                .unwrap_or(DEFAULT_MAX_PAYLOAD_BYTES)
+                .max(1024),
+            max_backpressure_msgs: parsed
+                .max_backpressure_msgs
+                .unwrap_or(DEFAULT_MAX_BACKPRESSURE_MSGS)
+                .max(1),
+            protocols: parsed.protocols.unwrap_or_default(),
+            require_jwt: parsed.require_jwt.unwrap_or(false),
+        })
+    }
+
+    pub fn select_subprotocol<'a>(&self, client_header: Option<&'a [u8]>) -> Option<String> {
+        let raw = client_header.and_then(|b| std::str::from_utf8(b).ok())?;
+        let offered: Vec<&str> = raw
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+            .collect();
+        if offered.is_empty() {
+            return None;
+        }
+        if self.protocols.is_empty() {
+            return Some(offered[0].to_string());
+        }
+        for p in offered {
+            if self.protocols.iter().any(|allowed| allowed == p) {
+                return Some(p.to_string());
+            }
+        }
+        None
+    }
+}
 
 pub enum WsOutMsg {
     Text(String),
@@ -60,7 +133,8 @@ struct WsQueue {
 }
 
 pub struct WsHub {
-    conns: Mutex<HashMap<u32, mpsc::UnboundedSender<WsOutMsg>>>,
+    conns: Mutex<HashMap<u32, mpsc::Sender<WsOutMsg>>>,
+    configs: Mutex<HashMap<u32, WsRouteConfig>>,
     topics: Mutex<HashMap<String, HashSet<u32>>>,
     conn_topics: Mutex<HashMap<u32, Vec<String>>>,
     queue: Mutex<WsQueue>,
@@ -76,6 +150,7 @@ impl WsHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             conns: Mutex::new(HashMap::new()),
+            configs: Mutex::new(HashMap::new()),
             topics: Mutex::new(HashMap::new()),
             conn_topics: Mutex::new(HashMap::new()),
             queue: Mutex::new(WsQueue {
@@ -87,6 +162,18 @@ impl WsHub {
             next_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_route_config(&self, route_id: u32, cfg: WsRouteConfig) {
+        self.configs.lock().insert(route_id, cfg);
+    }
+
+    pub fn get_route_config(&self, route_id: u32) -> WsRouteConfig {
+        self.configs
+            .lock()
+            .get(&route_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn set_tsfn(&self, raw: sys::napi_threadsafe_function) {
@@ -116,9 +203,9 @@ impl WsHub {
         }
     }
 
-    pub fn register_conn(&self) -> (u32, mpsc::UnboundedReceiver<WsOutMsg>) {
+    pub fn register_conn(&self, max_backpressure_msgs: usize) -> (u32, mpsc::Receiver<WsOutMsg>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(max_backpressure_msgs.max(1));
         self.conns.lock().insert(id, tx);
         (id, rx)
     }
@@ -141,7 +228,7 @@ impl WsHub {
     pub fn send(&self, ws_id: u32, msg: WsOutMsg) -> bool {
         let guard = self.conns.lock();
         if let Some(tx) = guard.get(&ws_id) {
-            tx.send(msg).is_ok()
+            tx.try_send(msg).is_ok()
         } else {
             false
         }
@@ -188,7 +275,7 @@ impl WsHub {
         let mut sent = 0u32;
         for id in targets {
             if let Some(tx) = conns.get(&id) {
-                if tx.send(WsOutMsg::Text(text.to_string())).is_ok() {
+                if tx.try_send(WsOutMsg::Text(text.to_string())).is_ok() {
                     sent += 1;
                 }
             }
@@ -215,7 +302,7 @@ impl WsHub {
         let mut sent = 0u32;
         for id in targets {
             if let Some(tx) = conns.get(&id) {
-                if tx.send(WsOutMsg::Binary(data.to_vec())).is_ok() {
+                if tx.try_send(WsOutMsg::Binary(data.to_vec())).is_ok() {
                     sent += 1;
                 }
             }
@@ -407,12 +494,14 @@ pub fn compute_ws_accept(sec_key: &[u8]) -> String {
 }
 
 /// Completes HTTP/1.1 101 WebSocket handshake and drives full-duplex RFC 6455 framing.
+#[allow(clippy::too_many_arguments)]
 pub async fn upgrade_and_serve_websocket<S>(
     mut stream: S,
     sec_key: &[u8],
-    subprotocol: Option<&[u8]>,
+    subprotocol: Option<&str>,
     route_id: u32,
     meta_json: String,
+    route_cfg: WsRouteConfig,
     hub: Arc<WsHub>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
@@ -426,9 +515,9 @@ pub async fn upgrade_and_serve_websocket<S>(
     handshake.extend_from_slice(accept.as_bytes());
     handshake.extend_from_slice(b"\r\n");
     if let Some(proto) = subprotocol {
-        if !proto.is_empty() && !proto.contains(&b'\r') && !proto.contains(&b'\n') {
+        if !proto.is_empty() && !proto.contains('\r') && !proto.contains('\n') {
             handshake.extend_from_slice(b"sec-websocket-protocol: ");
-            handshake.extend_from_slice(proto);
+            handshake.extend_from_slice(proto.as_bytes());
             handshake.extend_from_slice(b"\r\n");
         }
     }
@@ -438,10 +527,13 @@ pub async fn upgrade_and_serve_websocket<S>(
         return;
     }
 
-    let ws_stream = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(route_cfg.max_payload_bytes);
+    ws_config.max_frame_size = Some(route_cfg.max_payload_bytes);
+    let ws_stream = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_config)).await;
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
-    let (ws_id, mut out_rx) = hub.register_conn();
+    let (ws_id, mut out_rx) = hub.register_conn(route_cfg.max_backpressure_msgs);
     hub.emit(WsInboundEvent::Open {
         ws_id,
         route_id,

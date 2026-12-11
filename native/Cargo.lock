@@ -882,6 +882,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "regex",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

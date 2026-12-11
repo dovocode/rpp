@@ -482,7 +482,8 @@ fn write_hex_u64(mut v: u64, out: &mut Vec<u8>) {
 
 #[derive(Deserialize)]
 pub struct JwtMiddlewareConfigJson {
-    pub secret: String,
+    pub secret: Option<String>,
+    pub public_key: Option<String>,
     pub alg: Option<String>,
     pub iss: Option<String>,
     pub aud: Option<String>,
@@ -504,13 +505,36 @@ impl JwtAuthMiddleware {
         let cfg: JwtMiddlewareConfigJson =
             serde_json::from_str(json).map_err(|e| format!("Invalid JWT middleware config: {e}"))?;
         let alg = JwtAlg::parse(cfg.alg.as_deref())?;
-        let engine = JwtEngine::new(
-            cfg.secret.as_bytes(),
-            alg,
-            cfg.iss,
-            cfg.aud,
-            cfg.clock_tolerance.unwrap_or(0),
-        )?;
+        let engine = if alg.is_symmetric() {
+            let secret = cfg
+                .secret
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "JWT secret is required for symmetric algorithms".to_string())?;
+            JwtEngine::new(
+                secret.as_bytes(),
+                alg,
+                cfg.iss,
+                cfg.aud,
+                cfg.clock_tolerance.unwrap_or(0),
+            )?
+        } else {
+            let public_key = cfg
+                .public_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "JWT publicKey (PEM or JWK) is required for asymmetric algorithms".to_string()
+                })?;
+            JwtEngine::new_asymmetric(
+                alg,
+                None,
+                Some(public_key),
+                cfg.iss,
+                cfg.aud,
+                cfg.clock_tolerance.unwrap_or(0),
+            )?
+        };
         Ok(Self {
             engine,
             cookie_name: cfg.cookie,
@@ -538,6 +562,11 @@ impl JwtAuthMiddleware {
     #[inline]
     pub fn cookie_name(&self) -> Option<&str> {
         self.cookie_name.as_deref()
+    }
+
+    #[inline]
+    pub fn verify_token_bytes(&self, token: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.engine.verify_bytes(token)
     }
 
     /// Extracts Bearer token from Authorization header OR cookie value, verifies in Rust.

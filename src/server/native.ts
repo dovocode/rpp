@@ -83,7 +83,7 @@ export interface NativeServerInstance {
     encodings?: string[] | null,
   ): void;
   addStaticMount(configJson: string): void;
-  addWsRoute(pattern: string, routeId: number): void;
+  addWsRoute(pattern: string, routeId: number, configJson?: string | null): void;
   setWsCallback(
     cb: (
       eventType: number,
@@ -124,6 +124,10 @@ export interface NativeServerInstance {
   ): boolean;
   streamWrite(reqId: number, chunk: string | Buffer): boolean;
   streamEnd(reqId: number): void;
+  setAbortCallback(cb: (reqId: number) => void): void;
+  watchAbort(reqId: number): boolean;
+  beginShutdown(): void;
+  inFlightCount(): number;
   wsSend(wsId: number, payload: string | Buffer, isBinary: boolean): boolean;
   wsClose(wsId: number, code?: number | null, reason?: string | null): void;
   wsSubscribe(wsId: number, topic: string): void;
@@ -143,18 +147,37 @@ export interface NativeBinding {
     maxBodyBytes?: number | null,
     keepAliveTimeoutMs?: number | null,
   ) => NativeServerInstance;
-  NativeJwt: new (
-    secret: string,
-    alg?: string | null,
-    iss?: string | null,
-    aud?: string | null,
-    clockTolerance?: number | null,
-  ) => NativeJwtInstance;
+  NativeJwt: {
+    new (
+      secret: string,
+      alg?: string | null,
+      iss?: string | null,
+      aud?: string | null,
+      clockTolerance?: number | null,
+    ): NativeJwtInstance;
+    asymmetric(
+      alg: string,
+      privateKey?: string | null,
+      publicKey?: string | null,
+      iss?: string | null,
+      aud?: string | null,
+      clockTolerance?: number | null,
+    ): NativeJwtInstance;
+  };
   jwtSignHs(payloadJson: string, secret: string, alg?: string | null): string;
   jwtVerifyHs(
     token: string,
     secret: string,
     alg?: string | null,
+    iss?: string | null,
+    aud?: string | null,
+    clockTolerance?: number | null,
+  ): string;
+  jwtSignAsymmetric(payloadJson: string, privateKey: string, alg: string): string;
+  jwtVerifyAsymmetric(
+    token: string,
+    publicKey: string,
+    alg: string,
     iss?: string | null,
     aud?: string | null,
     clockTolerance?: number | null,

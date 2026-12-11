@@ -1,5 +1,10 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import type { JwtAlgorithm } from '../jwt/index.js';
+import type {
+  AsymmetricJwtAlgorithm,
+  JwtAlgorithm,
+  JwtKeyInput,
+  SymmetricJwtAlgorithm,
+} from '../jwt/index.js';
 import type { Prettify } from '../schema/types.js';
 import type { CookieOptions } from './cookies.js';
 
@@ -102,9 +107,13 @@ export interface WebSocketConnection<
   readonly query: Record<string, string | undefined>;
   readonly headers: Record<string, string | undefined>;
   readonly ip: string;
+  /** Negotiated `Sec-WebSocket-Protocol` subprotocol, if any. */
+  readonly protocol?: string;
+  /** Verified JWT claims when `app.jwt(...)` authenticated the upgrade request. */
+  readonly jwt?: Record<string, unknown>;
   /** Per-connection user data bag (persists from `open` through `message` and `close`). */
   data: TData;
-  /** Send a text or binary WebSocket frame. Returns false if connection is closed. */
+  /** Send a text or binary WebSocket frame. Returns false if connection is closed or backpressure buffer is full. */
   send(data: string | Uint8Array | ArrayBuffer): boolean;
   /** Close the WebSocket connection with an optional RFC 6455 close code & reason. */
   close(code?: number, reason?: string): void;
@@ -120,6 +129,14 @@ export interface WebSocketHandlers<
   TParams = Record<string, string>,
   TData = Record<string, unknown>,
 > {
+  /** Maximum accepted inbound message / frame size in bytes. Defaults to 16 MB. */
+  readonly maxPayloadBytes?: number;
+  /** Maximum queued outbound messages per connection before `send()` returns `false` (backpressure). Defaults to 256. */
+  readonly maxBackpressure?: number;
+  /** Allowed `Sec-WebSocket-Protocol` subprotocols (first client-offered match is selected). */
+  readonly protocols?: readonly string[];
+  /** Reject WebSocket upgrades with HTTP `401` before `101` unless authenticated by `app.jwt(...)` (supports `Authorization`, cookie, or `?token=`). */
+  readonly requireJwt?: boolean;
   open?(ws: WebSocketConnection<TParams, TData>): void | Promise<void>;
   message?(
     ws: WebSocketConnection<TParams, TData>,
@@ -148,9 +165,7 @@ export interface DocsOptions extends OpenApiOptions {
   readonly specPath?: string;
 }
 
-export interface JwtMiddlewareOptions {
-  readonly secret: string;
-  readonly alg?: JwtAlgorithm;
+export interface JwtMiddlewareBaseOptions {
   readonly iss?: string;
   readonly aud?: string;
   readonly clockTolerance?: number;
@@ -160,6 +175,88 @@ export interface JwtMiddlewareOptions {
   readonly exclude?: readonly string[];
   /** When true, missing tokens do not return 401 (`c.jwt` is `undefined`). */
   readonly optional?: boolean;
+}
+
+export type JwtMiddlewareOptions =
+  | (JwtMiddlewareBaseOptions & {
+      readonly secret: string;
+      readonly alg?: SymmetricJwtAlgorithm;
+      readonly publicKey?: never;
+    })
+  | (JwtMiddlewareBaseOptions & {
+      readonly alg: AsymmetricJwtAlgorithm;
+      /** PEM SPKI/PKCS#1 public key string/Buffer or JWK object/JSON string. */
+      readonly publicKey: JwtKeyInput;
+      readonly secret?: never;
+    });
+
+export interface CloseOptions {
+  /** Maximum milliseconds to wait for in-flight requests to drain before hard teardown. Defaults to 5000. */
+  readonly timeoutMs?: number;
+}
+
+export type LifecycleHook = () => void | Promise<void>;
+
+export interface LogEntry {
+  readonly method: HttpMethod;
+  readonly path: string;
+  readonly status: number;
+  readonly durationMs: number;
+  readonly ip: string;
+  readonly requestId?: string;
+  readonly error?: unknown;
+}
+
+export interface LoggerOptions {
+  /** Output format (`'pretty'` or `'json'`). Defaults to `'pretty'`. */
+  readonly format?: 'pretty' | 'json';
+  /** Custom line sink (defaults to `console.log`). */
+  readonly sink?: (line: string) => void;
+  /** Structured log callback (overrides `sink` when provided). */
+  readonly onLog?: (entry: LogEntry) => void;
+  /** Optional predicate to skip logging specific paths/requests (e.g. health checks). */
+  readonly skip?: (c: Context<any, any, any, any, any, any>) => boolean;
+}
+
+export interface EtagOptions {
+  /** Emit weak ETags (`W/"..."`). Defaults to `true`. */
+  readonly weak?: boolean;
+}
+
+export interface CsrfOptions {
+  /** Allowed origin(s) for state-changing requests. Defaults to same-origin matching the `Host` header. */
+  readonly origin?: string | readonly string[] | RegExp | ((origin: string, c: Context<any, any, any, any, any, any>) => boolean);
+  /** Reject state-changing requests that omit both `Origin` and `Sec-Fetch-Site`. Defaults to `false`. */
+  readonly requireOrigin?: boolean;
+}
+
+export type BasicAuthOptions =
+  | {
+      readonly username: string;
+      readonly password: string;
+      readonly realm?: string;
+      readonly varKey?: string;
+    }
+  | {
+      readonly users: Record<string, string>;
+      readonly realm?: string;
+      readonly varKey?: string;
+    }
+  | {
+      readonly verify: (
+        username: string,
+        password: string,
+        c: Context<any, any, any, any, any, any>,
+      ) => boolean | Promise<boolean>;
+      readonly realm?: string;
+      readonly varKey?: string;
+    };
+
+export interface TimeoutOptions {
+  /** HTTP status returned on timeout. Defaults to `504`. */
+  readonly status?: number;
+  /** JSON error message returned on timeout. Defaults to `'Gateway Timeout'`. */
+  readonly message?: string;
 }
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
@@ -385,6 +482,11 @@ export interface Context<
   readonly cookies: Record<string, string | undefined>;
   /** Verified JWT claims populated by `app.jwt(...)` native Rust middleware. */
   readonly jwt: Record<string, unknown> | undefined;
+  /**
+   * Lazily initialized `AbortSignal` that aborts when the client disconnects or `app.timeout()` triggers.
+   * Zero overhead on routes that never access `c.signal`.
+   */
+  readonly signal: AbortSignal;
   /** Read-only view of typed per-request variables populated via `c.set(key, value)`. */
   readonly var: Readonly<TVariables>;
 

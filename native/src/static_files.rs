@@ -16,10 +16,17 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::mpsc;
 
 const DOTFILES_IGNORE: u8 = 0;
 const DOTFILES_ALLOW: u8 = 1;
 const DOTFILES_DENY: u8 = 2;
+
+/// Files larger than 256 KB are streamed asynchronously in 64 KB chunks via `tokio::fs::File`
+/// so large downloads never block Tokio I/O workers or spike RSS memory.
+const STREAM_THRESHOLD_BYTES: u64 = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 pub struct StaticMountConfigJson {
@@ -330,6 +337,9 @@ fn serve_resolved_file(
                         format!("content-range: bytes {start}-{end}/{file_len}\r\n").as_bytes(),
                     );
                     if is_head {
+                        extra_headers.extend_from_slice(
+                            format!("content-length: {slice_len}\r\n").as_bytes(),
+                        );
                         return HttpResponse {
                             status: 206,
                             content_type: CT_NONE,
@@ -337,6 +347,18 @@ fn serve_resolved_file(
                             extra_headers,
                             stream_rx: None,
                         };
+                    }
+                    if (slice_len as u64) > STREAM_THRESHOLD_BYTES {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let rx = spawn_file_stream(&handle, serve_path, start, slice_len as u64);
+                            return HttpResponse {
+                                status: 206,
+                                content_type: CT_NONE,
+                                body: SmallBytes::Empty,
+                                extra_headers,
+                                stream_rx: Some(rx),
+                            };
+                        }
                     }
                     let Ok(mut f) = File::open(&serve_path) else {
                         return HttpResponse::simple_slice(404, CT_TEXT, b"Not Found");
@@ -382,6 +404,19 @@ fn serve_resolved_file(
         };
     }
 
+    if file_len > STREAM_THRESHOLD_BYTES {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let rx = spawn_file_stream(&handle, serve_path, 0, file_len);
+            return HttpResponse {
+                status: 200,
+                content_type: CT_NONE,
+                body: SmallBytes::Empty,
+                extra_headers,
+                stream_rx: Some(rx),
+            };
+        }
+    }
+
     match std::fs::read(&serve_path) {
         Ok(bytes) => HttpResponse {
             status: 200,
@@ -392,6 +427,43 @@ fn serve_resolved_file(
         },
         Err(_) => HttpResponse::simple_slice(404, CT_TEXT, b"Not Found"),
     }
+}
+
+fn spawn_file_stream(
+    handle: &tokio::runtime::Handle,
+    path: PathBuf,
+    start: u64,
+    total_len: u64,
+) -> mpsc::UnboundedReceiver<Option<Vec<u8>>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    handle.spawn(async move {
+        let Ok(mut file) = tokio::fs::File::open(&path).await else {
+            let _ = tx.send(None);
+            return;
+        };
+        if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+            let _ = tx.send(None);
+            return;
+        }
+        let mut remaining = total_len;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(STREAM_CHUNK_BYTES);
+            let mut chunk = vec![0u8; to_read];
+            match file.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    chunk.truncate(n);
+                    remaining = remaining.saturating_sub(n as u64);
+                    if tx.send(Some(chunk)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(None);
+    });
+    rx
 }
 
 fn strip_mount_prefix<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {

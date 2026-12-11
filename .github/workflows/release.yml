@@ -20,6 +20,8 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: rpp_native.linux-x64-gnu.node
+          - os: ubuntu-24.04-arm
+            artifact: rpp_native.linux-arm64-gnu.node
           - os: macos-latest
             artifact: rpp_native.darwin-arm64.node
           - os: windows-latest
