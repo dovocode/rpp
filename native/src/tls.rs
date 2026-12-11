@@ -108,8 +108,13 @@ pub fn build_tls_bundle(
             .map_err(|e| format!("Failed to initialize QUIC crypto config: {e}"))?;
 
         let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_bidi_streams(1024u32.into());
-        transport.max_concurrent_uni_streams(256u32.into());
+        transport.max_concurrent_bidi_streams(4096u32.into());
+        transport.max_concurrent_uni_streams(512u32.into());
+        transport.stream_receive_window((4 * 1024 * 1024u32).into());
+        transport.receive_window((32 * 1024 * 1024u32).into());
+        transport.send_window(32 * 1024 * 1024);
+        transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        transport.datagram_send_buffer_size(4 * 1024 * 1024);
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
 
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));

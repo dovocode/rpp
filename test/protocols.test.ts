@@ -242,6 +242,60 @@ describe('HTTP/1.1 pipelining, HTTP/2 (h2c + TLS h2), and HTTP/3 (QUIC)', () => 
     }
   });
 
+  it('handles multi-packet large bodies, query strings, and custom headers over HTTP/2 and HTTP/3', async () => {
+    const app = rpp({
+      tls: { selfSigned: true },
+      http2: true,
+      http3: true,
+    }).post('/echo', (c) => ({
+      tag: c.query.tag,
+      custom: c.headers['x-trace-id'],
+      len: typeof c.body === 'string' ? c.body.length : JSON.stringify(c.body).length,
+    }));
+
+    const server = await app.listen(0);
+    try {
+      const ca = server.certPem!;
+      const bigPayload = JSON.stringify({ data: 'x'.repeat(20_000) });
+
+      // HTTP/2 large multi-frame POST
+      const h2Client = http2.connect(server.url, { ca, rejectUnauthorized: true });
+      try {
+        const res = await h2Request(
+          h2Client,
+          'POST',
+          '/echo?tag=h2big',
+          { 'content-type': 'application/json', 'x-trace-id': 'trace-h2-99' },
+          bigPayload,
+        );
+        expect(res.status).toBe(200);
+        expect(JSON.parse(res.text)).toEqual({
+          tag: 'h2big',
+          custom: 'trace-h2-99',
+          len: bigPayload.length,
+        });
+      } finally {
+        h2Client.close();
+      }
+
+      // HTTP/3 large multi-packet POST
+      const h3Res = await fetchHttp3(`${server.url}/echo?tag=h3big`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-trace-id': 'trace-h3-99' },
+        body: bigPayload,
+        ca,
+      });
+      expect(h3Res.status).toBe(200);
+      expect(h3Res.json()).toEqual({
+        tag: 'h3big',
+        custom: 'trace-h3-99',
+        len: bigPayload.length,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
   it('batches pipelined HTTP/1.1 requests while preserving strict FIFO response order', async () => {
     const app = rpp().get('/item/:n', ({ params }) => `item-${params.n}`);
     const server = await app.listen(0);

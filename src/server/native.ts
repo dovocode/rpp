@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const MAX_BATCH = 512;
+export const MAX_BATCH = 2048;
 export const REQ_META_STRIDE = 16;
 export const RES_META_STRIDE = 6;
 

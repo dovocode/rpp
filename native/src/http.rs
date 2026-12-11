@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub const CT_TEXT: u8 = 0;
 pub const CT_JSON: u8 = 1;
@@ -134,6 +134,28 @@ impl HttpResponse {
     }
 }
 
+pub enum ResponseSink {
+    Oneshot(oneshot::Sender<HttpResponse>),
+    Channel {
+        slot: u32,
+        tx: mpsc::UnboundedSender<(u32, HttpResponse)>,
+    },
+}
+
+impl ResponseSink {
+    #[inline]
+    pub fn send(self, resp: HttpResponse) {
+        match self {
+            ResponseSink::Oneshot(tx) => {
+                let _ = tx.send(resp);
+            }
+            ResponseSink::Channel { slot, tx } => {
+                let _ = tx.send((slot, resp));
+            }
+        }
+    }
+}
+
 pub struct PendingRequest {
     pub route_id: u32,
     pub method_code: u8,
@@ -145,7 +167,7 @@ pub struct PendingRequest {
     pub headers: Option<Vec<u8>>,
     pub body: Option<Vec<u8>>,
     pub jwt_payload: Option<Vec<u8>>,
-    pub resp_tx: oneshot::Sender<HttpResponse>,
+    pub resp_tx: ResponseSink,
 }
 
 pub trait RequestDispatcher: Send + Sync + 'static {
@@ -155,6 +177,7 @@ pub trait RequestDispatcher: Send + Sync + 'static {
 
 thread_local! {
     static TL_DATE_HEADER: RefCell<(u64, [u8; 37])> = const { RefCell::new((0, [0u8; 37])) };
+    static TL_DATE_HV: RefCell<(u64, Option<::http::header::HeaderValue>)> = const { RefCell::new((0, None)) };
 }
 
 fn format_date_header_into(secs: u64, dst: &mut [u8; 37]) {
@@ -220,10 +243,35 @@ impl DateCache {
     }
 
     #[inline]
-    pub fn current_date_value(&self) -> String {
+    pub fn current_date_bytes(&self) -> [u8; 29] {
         let secs = self.epoch_secs.load(Ordering::Relaxed);
-        let ts = UNIX_EPOCH + Duration::from_secs(secs);
-        httpdate::fmt_http_date(ts)
+        TL_DATE_HEADER.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != secs {
+                format_date_header_into(secs, &mut guard.1);
+                guard.0 = secs;
+            }
+            let mut out = [0u8; 29];
+            out.copy_from_slice(&guard.1[6..35]);
+            out
+        })
+    }
+
+    #[inline]
+    pub fn current_date_header_value(&self) -> ::http::header::HeaderValue {
+        let secs = self.epoch_secs.load(Ordering::Relaxed);
+        TL_DATE_HV.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != secs || guard.1.is_none() {
+                let ts = UNIX_EPOCH + Duration::from_secs(secs);
+                let formatted = httpdate::fmt_http_date(ts);
+                let hv = ::http::header::HeaderValue::from_str(&formatted)
+                    .unwrap_or_else(|_| ::http::header::HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"));
+                guard.0 = secs;
+                guard.1 = Some(hv);
+            }
+            guard.1.as_ref().unwrap().clone()
+        })
     }
 }
 
@@ -923,7 +971,7 @@ pub async fn handle_http1_connection<S, D>(
                         headers: packed_headers,
                         body: body_bytes,
                         jwt_payload,
-                        resp_tx,
+                        resp_tx: ResponseSink::Oneshot(resp_tx),
                     };
 
                     if !read_buf.is_empty() && !conn_close && pipe_reqs.len() < 63 {

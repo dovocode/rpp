@@ -131,7 +131,8 @@ async function main() {
       for (const [label, opts] of [
         ['rpp HTTP/1.1 (64 conns)', { protocol: 'h1', connections: 64, pipeline: 1, durationMs }],
         ['rpp HTTP/1.1 pipelined (64x16)', { protocol: 'h1', connections: 64, pipeline: 16, durationMs }],
-        ['rpp HTTP/2 h2c (8 conns x 32 streams)', { protocol: 'h2c', connections: 8, streams: 32, durationMs }],
+        ['rpp HTTP/2 h2c (8x32 streams)', { protocol: 'h2c', connections: 8, streams: 32, durationMs }],
+        ['rpp HTTP/2 h2c (16x64 streams)', { protocol: 'h2c', connections: 16, streams: 64, durationMs }],
       ] as const) {
         process.stdout.write(`Running ${label}...`);
         const map = new Map<string, LoadResult>();
@@ -156,7 +157,9 @@ async function main() {
     try {
       for (const [label, opts] of [
         ['rpp HTTP/2 TLS h2 (8x32 streams)', { protocol: 'h2', connections: 8, streams: 32, caFile: caPath, durationMs }],
+        ['rpp HTTP/2 TLS h2 (16x64 streams)', { protocol: 'h2', connections: 16, streams: 64, caFile: caPath, durationMs }],
         ['rpp HTTP/3 QUIC h3 (8x32 streams)', { protocol: 'h3', connections: 8, streams: 32, caFile: caPath, durationMs }],
+        ['rpp HTTP/3 QUIC h3 (16x64 streams)', { protocol: 'h3', connections: 16, streams: 64, caFile: caPath, durationMs }],
       ] as const) {
         process.stdout.write(`Running ${label}...`);
         const map = new Map<string, LoadResult>();
@@ -203,16 +206,20 @@ async function main() {
     const p = port++;
     const child = await spawnServer('fastify-h2c', p);
     try {
-      const label = 'Fastify v5 HTTP/2 h2c (8x32 streams)';
-      process.stdout.write(`Running ${label}...`);
-      const map = new Map<string, LoadResult>();
-      for (const sc of scenarios) {
-        const st = runLoadgen(p, sc, { protocol: 'h2c', connections: 8, streams: 32, durationMs });
-        map.set(sc.name, st);
-        process.stdout.write(` ${Math.round(st.rps / 1000)}k`);
+      for (const [label, opts] of [
+        ['Fastify v5 HTTP/2 h2c (8x32 streams)', { protocol: 'h2c', connections: 8, streams: 32, durationMs }],
+        ['Fastify v5 HTTP/2 h2c (16x64 streams)', { protocol: 'h2c', connections: 16, streams: 64, durationMs }],
+      ] as const) {
+        process.stdout.write(`Running ${label}...`);
+        const map = new Map<string, LoadResult>();
+        for (const sc of scenarios) {
+          const st = runLoadgen(p, sc, opts);
+          map.set(sc.name, st);
+          process.stdout.write(` ${Math.round(st.rps / 1000)}k`);
+        }
+        process.stdout.write(' done\n');
+        rows.push({ label, results: map });
       }
-      process.stdout.write(' done\n');
-      rows.push({ label, results: map });
     } finally {
       child.kill('SIGTERM');
       await new Promise((r) => setTimeout(r, 150));

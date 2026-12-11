@@ -351,8 +351,10 @@ async fn run_h2(
             let sni = ServerName::try_from(host_name.clone()).expect("Invalid SNI host");
             let tls_stream = connector.connect(sni, tcp).await.expect("H2 TLS handshake failed");
             let (sr, conn) = h2::client::Builder::new()
-                .initial_window_size(1024 * 1024)
-                .initial_connection_window_size(2 * 1024 * 1024)
+                .max_frame_size(65536)
+                .max_send_buffer_size(2 * 1024 * 1024)
+                .initial_window_size(2 * 1024 * 1024)
+                .initial_connection_window_size(8 * 1024 * 1024)
                 .handshake::<_, Bytes>(tls_stream)
                 .await
                 .expect("H2 TLS handshake failed");
@@ -362,8 +364,10 @@ async fn run_h2(
             sr
         } else {
             let (sr, conn) = h2::client::Builder::new()
-                .initial_window_size(1024 * 1024)
-                .initial_connection_window_size(2 * 1024 * 1024)
+                .max_frame_size(65536)
+                .max_send_buffer_size(2 * 1024 * 1024)
+                .initial_window_size(2 * 1024 * 1024)
+                .initial_connection_window_size(8 * 1024 * 1024)
                 .handshake::<_, Bytes>(tcp)
                 .await
                 .expect("H2c handshake failed");
@@ -459,7 +463,12 @@ async fn run_h3(
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*tls_cfg).clone())
         .expect("QUIC client crypto config failed");
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(1024u32.into());
+    transport.max_concurrent_bidi_streams(4096u32.into());
+    transport.stream_receive_window((4 * 1024 * 1024u32).into());
+    transport.receive_window((32 * 1024 * 1024u32).into());
+    transport.send_window(32 * 1024 * 1024);
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(Arc::new(transport));
 
@@ -564,7 +573,7 @@ async fn run_h3(
     handles
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 6)]
+#[tokio::main(flavor = "multi_thread", worker_threads = 8)]
 async fn main() {
     let args = parse_args();
     let measuring = Arc::new(AtomicBool::new(false));

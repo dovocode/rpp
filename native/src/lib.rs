@@ -1,4 +1,5 @@
 mod h2_h3;
+mod h3_native;
 mod http;
 mod jwt;
 mod middleware;
@@ -7,10 +8,11 @@ mod router;
 mod tls;
 mod validator;
 
-use crate::h2_h3::{bind_udp_socket, run_h3_server, run_tcp_server};
+use crate::h2_h3::{bind_udp_socket, run_tcp_server};
+use crate::h3_native::run_native_h3_server;
 use crate::http::{
-    bind_listener, DateCache, HttpResponse, PendingRequest, RequestDispatcher, ServerConfig,
-    SmallBytes, CT_JSON,
+    bind_listener, DateCache, HttpResponse, PendingRequest, RequestDispatcher, ResponseSink,
+    ServerConfig, SmallBytes, CT_JSON,
 };
 use crate::jwt::{sign_cookie_value, verify_cookie_value, JwtAlg, JwtEngine};
 use crate::middleware::{
@@ -31,10 +33,10 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{watch, Notify};
 use tokio_rustls::TlsAcceptor;
 
-const MAX_BATCH: usize = 512;
+const MAX_BATCH: usize = 2048;
 const REQ_META_STRIDE: usize = 16;
 const RES_META_STRIDE: usize = 6;
 
@@ -66,9 +68,10 @@ struct BridgeState {
     tsfn: AtomicPtr<c_void>,
     buffers: OnceLock<SharedBuffers>,
     buffer_refs: Mutex<Vec<sys::napi_ref>>,
-    /// Reusable JS-main-thread batch scratchpad (accessed ONLY inside `call_js_batch`).
+    /// Reusable JS-main-thread batch scratchpads (accessed ONLY inside `call_js_batch`).
     local_batch: UnsafeCell<Vec<PendingRequest>>,
-    async_pending: Mutex<HashMap<u32, oneshot::Sender<HttpResponse>>>,
+    local_req_ids: UnsafeCell<Box<[u32; MAX_BATCH]>>,
+    async_pending: Mutex<HashMap<u32, ResponseSink>>,
     overflow_bodies: Mutex<HashMap<u32, Vec<u8>>>,
     rewake: Notify,
     next_req_id: AtomicU32,
@@ -82,7 +85,7 @@ unsafe impl Sync for BridgeState {}
 impl RequestDispatcher for BridgeState {
     fn enqueue(&self, req: PendingRequest) {
         if self.closed.load(Ordering::Relaxed) {
-            let _ = req.resp_tx.send(HttpResponse::simple_slice(
+            req.resp_tx.send(HttpResponse::simple_slice(
                 503,
                 CT_JSON,
                 b"{\"error\":\"Server shutting down\"}",
@@ -92,7 +95,7 @@ impl RequestDispatcher for BridgeState {
         let should_wake = {
             let mut q = self.queue.lock();
             if q.closed {
-                let _ = req.resp_tx.send(HttpResponse::simple_slice(
+                req.resp_tx.send(HttpResponse::simple_slice(
                     503,
                     CT_JSON,
                     b"{\"error\":\"Server shutting down\"}",
@@ -128,7 +131,7 @@ impl RequestDispatcher for BridgeState {
         }
         if self.closed.load(Ordering::Relaxed) {
             for req in reqs.drain(..) {
-                let _ = req.resp_tx.send(HttpResponse::simple_slice(
+                req.resp_tx.send(HttpResponse::simple_slice(
                     503,
                     CT_JSON,
                     b"{\"error\":\"Server shutting down\"}",
@@ -140,7 +143,7 @@ impl RequestDispatcher for BridgeState {
             let mut q = self.queue.lock();
             if q.closed {
                 for req in reqs.drain(..) {
-                    let _ = req.resp_tx.send(HttpResponse::simple_slice(
+                    req.resp_tx.send(HttpResponse::simple_slice(
                         503,
                         CT_JSON,
                         b"{\"error\":\"Server shutting down\"}",
@@ -200,34 +203,29 @@ unsafe extern "C" fn call_js_batch(
     let res_bytes_len = b.res_bytes_len;
 
     let local_batch = &mut *state.local_batch.get();
+    let req_ids = &mut *state.local_req_ids.get();
     let mut should_reschedule = false;
 
     for _round in 0..4 {
-        local_batch.clear();
-        {
+        if local_batch.is_empty() {
             let mut q = state.queue.lock();
             if q.items.is_empty() || q.closed {
                 q.scheduled = false;
                 break;
             }
-            if q.items.len() <= MAX_BATCH {
-                // O(1) pointer swap — zero element copies while holding queue lock!
-                std::mem::swap(&mut q.items, local_batch);
-            } else {
-                local_batch.extend(q.items.drain(..MAX_BATCH));
-            }
+            // Always O(1) pointer swap under lock — never memmove while holding queue mutex!
+            std::mem::swap(&mut q.items, local_batch);
         }
 
-        let batch_len = local_batch.len();
+        let batch_len = local_batch.len().min(MAX_BATCH);
         let req_meta = std::slice::from_raw_parts_mut(req_meta_ptr, MAX_BATCH * REQ_META_STRIDE);
         let res_meta = std::slice::from_raw_parts_mut(res_meta_ptr, MAX_BATCH * RES_META_STRIDE);
         let req_bytes = std::slice::from_raw_parts_mut(req_bytes_ptr, req_bytes_len);
         let res_bytes = std::slice::from_raw_parts(res_bytes_ptr, res_bytes_len);
 
-        let mut req_ids = [0u32; MAX_BATCH];
         let mut byte_cursor = 0usize;
 
-        for (i, req) in local_batch.iter_mut().enumerate() {
+        for (i, req) in local_batch[..batch_len].iter_mut().enumerate() {
             let req_id = state.next_req_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             let req_id = if req_id == 0 {
                 state.next_req_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
@@ -383,8 +381,8 @@ unsafe extern "C" fn call_js_batch(
             if !scope.is_null() {
                 sys::napi_close_handle_scope(raw_env, scope);
             }
-            for req in local_batch.drain(..) {
-                let _ = req.resp_tx.send(HttpResponse::simple_slice(
+            for req in local_batch.drain(..batch_len) {
+                req.resp_tx.send(HttpResponse::simple_slice(
                     500,
                     CT_JSON,
                     b"{\"error\":\"Internal Server Error\"}",
@@ -397,9 +395,9 @@ unsafe extern "C" fn call_js_batch(
             sys::napi_close_handle_scope(raw_env, scope);
         }
 
-        // Deliver all synchronous responses immediately (inline zero-alloc for <= 256B!)
+        // Deliver all synchronous responses immediately (inline zero-alloc for <= 96B!)
         let mut async_map_guard = None;
-        for (i, req) in local_batch.drain(..).enumerate() {
+        for (i, req) in local_batch.drain(..batch_len).enumerate() {
             let rbase = i * RES_META_STRIDE;
             let status = res_meta[rbase];
             if status == 0 {
@@ -424,7 +422,7 @@ unsafe extern "C" fn call_js_batch(
                     Vec::new()
                 };
 
-                let _ = req.resp_tx.send(HttpResponse {
+                req.resp_tx.send(HttpResponse {
                     status: status as u16,
                     content_type: ct,
                     body,
@@ -434,9 +432,10 @@ unsafe extern "C" fn call_js_batch(
         }
     }
 
+    let has_local_leftover = !local_batch.is_empty();
     {
         let mut q = state.queue.lock();
-        if q.items.is_empty() || q.closed {
+        if q.closed || (!has_local_leftover && q.items.is_empty()) {
             q.scheduled = false;
         } else {
             q.scheduled = true;
@@ -838,6 +837,7 @@ impl NativeServer {
             buffers: buffers_cell,
             buffer_refs: Mutex::new(refs),
             local_batch: UnsafeCell::new(Vec::with_capacity(128)),
+            local_req_ids: UnsafeCell::new(Box::new([0u32; MAX_BATCH])),
             async_pending: Mutex::new(HashMap::new()),
             overflow_bodies: Mutex::new(HashMap::new()),
             rewake: Notify::new(),
@@ -888,26 +888,41 @@ impl NativeServer {
         let (std_listener, local_addr) =
             bind_listener(&host, port as u16, use_reuse_port).map_err(Error::from_reason)?;
 
-        // Bind UDP socket on the exact same port when HTTP/3 (QUIC) is enabled
-        let udp_socket_opt = if enable_http3 {
-            Some(bind_udp_socket(local_addr, use_reuse_port).map_err(Error::from_reason)?)
-        } else {
-            None
-        };
-
-        let alt_svc_val: Option<Arc<str>> = if enable_http3 {
-            let max_age = proto_cfg.alt_svc_max_age.unwrap_or(86400);
-            Some(Arc::from(format!("h3=\":{}\"; ma={max_age}", local_addr.port())))
-        } else {
-            None
-        };
-        let alt_svc_h1_line = alt_svc_val
-            .as_ref()
-            .map(|v| format!("alt-svc: {v}\r\n").into_bytes());
-
         let workers = worker_threads
             .map(|w| w as usize)
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4));
+
+        // Bind UDP socket(s) on the exact same port when HTTP/3 (QUIC) is enabled.
+        // On Linux (when not externally clustered), bind multiple SO_REUSEPORT UDP endpoints
+        // so QUIC packet I/O and TLS 1.3 encryption scale across Tokio worker threads in parallel!
+        let udp_sockets: Vec<std::net::UdpSocket> = if enable_http3 {
+            #[cfg(target_os = "linux")]
+            let h3_count = if use_reuse_port { 1 } else { workers.min(8).max(1) };
+            #[cfg(not(target_os = "linux"))]
+            let h3_count = 1usize;
+
+            let udp_reuse = use_reuse_port || h3_count > 1;
+            let mut socks = Vec::with_capacity(h3_count);
+            for _ in 0..h3_count {
+                socks.push(bind_udp_socket(local_addr, udp_reuse).map_err(Error::from_reason)?);
+            }
+            socks
+        } else {
+            Vec::new()
+        };
+
+        let alt_svc_str = if enable_http3 {
+            let max_age = proto_cfg.alt_svc_max_age.unwrap_or(86400);
+            Some(format!("h3=\":{}\"; ma={max_age}", local_addr.port()))
+        } else {
+            None
+        };
+        let alt_svc_hv = alt_svc_str
+            .as_deref()
+            .and_then(|s| ::http::header::HeaderValue::from_str(s).ok());
+        let alt_svc_h1_line = alt_svc_str
+            .as_deref()
+            .map(|v| format!("alt-svc: {v}\r\n").into_bytes());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers.max(1))
@@ -988,26 +1003,35 @@ impl NativeServer {
                 tcp_config,
                 tls_acceptor,
                 enable_h2c,
-                alt_svc_val,
+                alt_svc_hv,
                 tcp_shutdown,
             )
             .await;
         });
 
-        if let (Some(udp_sock), Some(qcfg)) = (udp_socket_opt, quic_config) {
-            runtime.spawn(async move {
-                run_h3_server(
-                    udp_sock,
-                    qcfg,
-                    router_arc,
-                    middlewares_arc,
-                    bridge_arc,
-                    date_cache,
-                    config,
-                    shutdown_rx,
-                )
-                .await;
-            });
+        if let Some(qcfg) = quic_config {
+            for udp_sock in udp_sockets {
+                let qcfg = qcfg.clone();
+                let router_c = Arc::clone(&router_arc);
+                let middlewares_c = Arc::clone(&middlewares_arc);
+                let bridge_c = Arc::clone(&bridge_arc);
+                let date_c = Arc::clone(&date_cache);
+                let config_c = Arc::clone(&config);
+                let shutdown_c = shutdown_rx.clone();
+                runtime.spawn(async move {
+                    run_native_h3_server(
+                        udp_sock,
+                        qcfg,
+                        router_c,
+                        middlewares_c,
+                        bridge_c,
+                        date_c,
+                        config_c,
+                        shutdown_c,
+                    )
+                    .await;
+                });
+            }
         }
 
         self.bridge = Some(bridge);
@@ -1045,7 +1069,7 @@ impl NativeServer {
             Either::B(b) => SmallBytes::from_slice(b.as_ref()),
         };
         let hdr_bytes = extra_headers.map(|s| s.into_bytes()).unwrap_or_default();
-        let _ = tx.send(HttpResponse {
+        tx.send(HttpResponse {
             status: status as u16,
             content_type: content_type as u8,
             body: body_bytes,

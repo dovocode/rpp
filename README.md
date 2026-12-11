@@ -4,7 +4,7 @@ Type-safe HTTP server for Node.js, Bun, and Deno powered by a Rust native HTTP/1
 
 ## Features
 
-- **Rust native HTTP/1.1, HTTP/2 & HTTP/3 engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + `h2` + `quinn`/`h3`), zero-copy `httparse` parsing, batched HTTP/1.1 pipelining (`enqueue_many`), dual `matchit` radix-tree + zero-alloc constrained router with 96-byte inline stack-packed parameters, thread-local RFC 7231 `Date` headers, TLS ALPN (`h2` + `http/1.1`), cleartext `h2c`, QUIC UDP HTTP/3 (`h3` + `Alt-Svc`), keep-alive, and chunked transfer encoding.
+- **Rust native HTTP/1.1, HTTP/2 & HTTP/3 engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + zero-spawn batched `h2` + native RFC 9114/9204 HTTP/3 directly over `quinn` with `SO_REUSEPORT` UDP scaling), zero-copy `httparse` parsing, batched HTTP/1.1 pipelining (`enqueue_many`), dual `matchit` radix-tree + zero-alloc constrained router with 96-byte inline stack-packed parameters, thread-local RFC 7231 `Date` headers, TLS ALPN (`h2` + `http/1.1`), cleartext `h2c`, QUIC UDP HTTP/3 (`h3` + `Alt-Svc`), keep-alive, and chunked transfer encoding.
 - **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are swapped in O(1) into pinned shared memory buffers and dispatched into V8 in a single lock-free N-API call per batch, with 96-byte inline zero-alloc responses, pooled synchronous contexts, JIT fixed-shape param factories, and full async `Promise` support.
 - **Standard Schema v1 (`@standard-schema/spec`)**: Pass `rpp/schema`, Zod, Valibot, ArkType, or any Standard Schema v1 validator (sync or async) for `params`, `query`, `headers`, `body`, and `response`.
 - **Benchmaxxed schema library (`rpp/schema`)**: Zod-like immutable API (`s.object`, `s.string`, `s.number`, `s.enum`, `s.array`, `s.tuple`, `s.record`, `s.union`, `s.discriminatedUnion`, `s.coerce.*`, `.optional()`, `.nullable()`, `.default()`, `.transform()`, `.refine()`) that JIT-compiles validators, error collectors, and fast JSON serializers (`stringify`) AND exports a declarative IR for native Rust body pre-validation.
@@ -290,17 +290,22 @@ Multi-param, wildcard catch-all, inline regex-constrained, and optional-param ro
 
 ### HTTP/1.1 Pipelining, HTTP/2 (`h2c` + TLS `h2`) & HTTP/3 (QUIC) (`pnpm run bench:protocols`)
 
-Measured with `rpp-loadgen` (0 errors, single server process on Node v24):
+Measured with `rpp-loadgen` (0 errors, single server process on Node v24; `16×64` streams matches `64×16` HTTP/1.1 pipelining at 1,024 concurrent requests):
 
 | Protocol / Server | `GET /ping` | `GET /orgs/.../issues/:id` (3 params) | `POST /users` (validated JSON) |
 |---|---:|---:|---:|
-| **`@dovocode/rpp` HTTP/1.1 pipelined (64×16)** | **6,046,808 req/s** (p50 156µs) | **1,692,260 req/s** (p50 606µs) | **654,194 req/s** (p50 1.56ms) |
-| **`@dovocode/rpp` HTTP/2 TLS `h2` (8×32 streams)** | **669,857 req/s** (p50 372µs) | **630,972 req/s** (p50 398µs) | **410,890 req/s** (p50 617µs) |
-| **`@dovocode/rpp` HTTP/1.1 (64 conns)** | **663,918 req/s** (p50 92µs) | **589,908 req/s** (p50 100µs) | **407,843 req/s** (p50 150µs) |
-| **`@dovocode/rpp` HTTP/2 `h2c` (8×32 streams)** | **658,319 req/s** (p50 368µs) | **607,106 req/s** (p50 404µs) | **426,983 req/s** (p50 595µs) |
-| **`@dovocode/rpp` HTTP/3 QUIC `h3` (8×32 streams)** | **292,903 req/s** (p50 852µs) | **308,082 req/s** (p50 812µs) | **273,646 req/s** (p50 916µs) |
-| `Fastify v5` HTTP/1.1 pipelined (64×16) | 128,747 req/s (**47.0x** slower) | 121,332 req/s (**13.9x** slower) | 71,633 req/s (**9.1x** slower) |
-| `Fastify v5` HTTP/2 `h2c` (8×32 streams) | 79,379 req/s (**8.3x** slower) | 78,815 req/s (**7.7x** slower) | 58,283 req/s (**7.3x** slower) |
+| **`@dovocode/rpp` HTTP/1.1 pipelined (64×16)** | **4,388,253 req/s** (p50 199µs) | **1,734,956 req/s** (p50 587µs) | **648,129 req/s** (p50 1.63ms) |
+| **`@dovocode/rpp` HTTP/2 TLS `h2` (16×64 streams)** | **1,174,483 req/s** (p50 817µs) | **846,536 req/s** (p50 1.15ms) | **471,983 req/s** (p50 2.13ms) |
+| **`@dovocode/rpp` HTTP/2 `h2c` (16×64 streams)** | **1,157,713 req/s** (p50 815µs) | **1,031,266 req/s** (p50 961µs) | **542,252 req/s** (p50 1.88ms) |
+| **`@dovocode/rpp` HTTP/2 `h2c` (8×32 streams)** | **922,636 req/s** (p50 267µs) | **764,029 req/s** (p50 324µs) | **448,489 req/s** (p50 553µs) |
+| **`@dovocode/rpp` HTTP/2 TLS `h2` (8×32 streams)** | **839,890 req/s** (p50 291µs) | **651,603 req/s** (p50 368µs) | **427,458 req/s** (p50 588µs) |
+| **`@dovocode/rpp` HTTP/3 QUIC `h3` (16×64 streams)** | **469,286 req/s** (p50 2.11ms) | **407,483 req/s** (p50 2.44ms) | **319,022 req/s** (p50 3.13ms) |
+| **`@dovocode/rpp` HTTP/3 QUIC `h3` (8×32 streams)** | **323,234 req/s** (p50 759µs) | **313,116 req/s** (p50 794µs) | **279,620 req/s** (p50 891µs) |
+| `Fastify v5` HTTP/1.1 pipelined (64×16) | 130,732 req/s (**33.6x** slower) | 118,910 req/s (**14.6x** slower) | 72,605 req/s (**8.9x** slower) |
+| `Fastify v5` HTTP/2 `h2c` (8×32 streams) | 65,676 req/s (**14.0x** slower) | 67,196 req/s (**11.4x** slower) | 56,021 req/s (**8.0x** slower) |
+| `Fastify v5` HTTP/2 `h2c` (16×64 streams) | 66,589 req/s (**17.4x** slower) | 66,221 req/s (**15.6x** slower) | 54,874 req/s (**9.9x** slower) |
+
+> **Why HTTP/3 (QUIC) is ~470k req/s while HTTP/2 (TLS) is ~1.17M–1.33M req/s:** On Linux loopback, TCP HTTP/2 coalesces hundreds of frames into 64 KB segments and single TLS records, whereas QUIC runs in user space over UDP with 1,200–1,452 byte datagrams, per-packet TLS 1.3 AEAD encryption + header protection, and per-stream congestion/ACK tracking (`quinn` raw echo with zero HTTP/3 and zero JS tops out at ~789k req/s on this 16-core machine, and `rpp-loadgen`'s `h3` client uses ~6.1 cores alongside the server's ~5.9 cores). Even with full QUIC TLS 1.3 encryption and real JS execution, `@dovocode/rpp` HTTP/3 is **7.0x faster** than Fastify v5 over cleartext TCP HTTP/2 (`h2c`).
 
 ### Multi-Threaded Rust I/O & JS Cluster Scaling (`pnpm run bench:cluster`)
 

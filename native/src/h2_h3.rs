@@ -1,10 +1,16 @@
 use crate::http::{
-    handle_http1_connection, DateCache, RequestDispatcher, ServerConfig,
+    handle_http1_connection, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
+    ResponseSink, ServerConfig,
 };
 use crate::middleware::NativeMiddlewareStack;
-use crate::protocol::dispatch_http_request;
+use crate::protocol::{
+    dispatch_http_request, finalize_http_response, prepare_http_request_with_sink,
+    PreparedDispatch, ResponseBuildCtx,
+};
 use crate::router::AppRouter;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
+use http::header::HeaderValue;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -12,10 +18,21 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Shared per-connection context — 1 `Arc::clone` instead of 7 `Arc`s + `String::clone` per stream!
+struct ConnCtx<D: RequestDispatcher> {
+    peer_ip: String,
+    router: Arc<AppRouter>,
+    middlewares: Arc<NativeMiddlewareStack>,
+    dispatcher: Arc<D>,
+    date_cache: Arc<DateCache>,
+    config: Arc<ServerConfig>,
+    alt_svc_hv: Option<HeaderValue>,
+}
 
 /// Stream wrapper that replays bytes already read while peeking for the HTTP/2 (`h2c`) preface.
 pub struct PrefixedStream<S> {
@@ -69,63 +86,112 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
-/// Serves an HTTP/2 connection (works over both TLS ALPN `h2` and cleartext `h2c`).
-pub async fn serve_h2_connection<S, D>(
-    io: S,
-    peer_ip: String,
-    router: Arc<AppRouter>,
-    middlewares: Arc<NativeMiddlewareStack>,
-    dispatcher: Arc<D>,
-    date_cache: Arc<DateCache>,
-    config: Arc<ServerConfig>,
-    alt_svc_value: Option<Arc<str>>,
-    mut shutdown: watch::Receiver<bool>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-    D: RequestDispatcher,
-{
-    let mut builder = h2::server::Builder::new();
-    builder
-        .max_concurrent_streams(1024)
-        .initial_window_size(1024 * 1024)
-        .initial_connection_window_size(2 * 1024 * 1024);
+struct PendingH2Slot {
+    respond: h2::server::SendResponse<Bytes>,
+    ctx: ResponseBuildCtx,
+}
 
-    let mut conn = match builder.handshake(io).await {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+#[inline]
+fn send_h2_response(
+    mut respond: h2::server::SendResponse<Bytes>,
+    http_resp: http::Response<()>,
+    resp_body: Bytes,
+) {
+    if resp_body.is_empty() {
+        let _ = respond.send_response(http_resp, true);
+    } else if let Ok(mut send) = respond.send_response(http_resp, false) {
+        let _ = send.send_data(resp_body, true);
+    }
+}
 
-    loop {
-        let next = tokio::select! {
-            res = conn.accept() => res,
-            _ = shutdown.changed() => {
-                conn.graceful_shutdown();
-                break;
+#[inline]
+fn send_h2_413(mut respond: h2::server::SendResponse<Bytes>) {
+    let mut resp = http::Response::new(());
+    *resp.status_mut() = http::StatusCode::PAYLOAD_TOO_LARGE;
+    if let Ok(mut send) = respond.send_response(resp, false) {
+        let _ = send.send_data(Bytes::from_static(b"Payload Too Large"), true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn enqueue_inline_h2_request<D: RequestDispatcher>(
+    parts: http::request::Parts,
+    body: Vec<u8>,
+    respond: h2::server::SendResponse<Bytes>,
+    ctx: &ConnCtx<D>,
+    resp_tx: &mpsc::UnboundedSender<(u32, HttpResponse)>,
+    slots: &mut Vec<Option<PendingH2Slot>>,
+    free_slots: &mut Vec<u32>,
+    in_flight: &mut usize,
+    local_pending: &mut Vec<PendingRequest>,
+) {
+    let mut allocated_slot: Option<u32> = None;
+    match prepare_http_request_with_sink(
+        parts.method.as_str(),
+        &parts.uri,
+        &parts.headers,
+        body,
+        &ctx.peer_ip,
+        &ctx.router,
+        &ctx.middlewares,
+        &ctx.date_cache,
+        ctx.alt_svc_hv.as_ref(),
+        || {
+            let slot_idx = if let Some(s) = free_slots.pop() {
+                s
+            } else {
+                let s = slots.len() as u32;
+                slots.push(None);
+                s
+            };
+            allocated_slot = Some(slot_idx);
+            ResponseSink::Channel {
+                slot: slot_idx,
+                tx: resp_tx.clone(),
             }
-        };
+        },
+    ) {
+        PreparedDispatch::Immediate((http_resp, resp_body)) => {
+            send_h2_response(respond, http_resp, resp_body);
+        }
+        PreparedDispatch::Pending { pending, ctx: rctx } => {
+            let slot_idx = allocated_slot.expect("slot allocated for pending request");
+            slots[slot_idx as usize] = Some(PendingH2Slot {
+                respond,
+                ctx: rctx,
+            });
+            *in_flight += 1;
+            local_pending.push(pending);
+        }
+    }
+}
 
-        let Some(Ok((req, mut respond))) = next else {
-            break;
-        };
-
-        let peer_ip = peer_ip.clone();
-        let router = Arc::clone(&router);
-        let middlewares = Arc::clone(&middlewares);
-        let dispatcher = Arc::clone(&dispatcher);
-        let date_cache = Arc::clone(&date_cache);
-        let config = Arc::clone(&config);
-        let alt_svc_value = alt_svc_value.clone();
-
-        tokio::spawn(async move {
-            let (parts, mut recv_stream) = req.into_parts();
-            let mut body_buf = Vec::new();
-            let mut too_large = false;
-
+fn spawn_h2_body_task<D: RequestDispatcher>(
+    task_ctx: Arc<ConnCtx<D>>,
+    parts: http::request::Parts,
+    mut recv_stream: h2::RecvStream,
+    first_chunk: Option<Bytes>,
+    respond: h2::server::SendResponse<Bytes>,
+) {
+    tokio::spawn(async move {
+        let mut body_buf = Vec::new();
+        let mut too_large = false;
+        if let Some(chunk) = first_chunk {
+            let clen = chunk.len();
+            if clen > task_ctx.config.max_body_bytes {
+                too_large = true;
+            } else {
+                body_buf.extend_from_slice(&chunk);
+                let _ = recv_stream.flow_control().release_capacity(clen);
+            }
+        }
+        if !too_large && !recv_stream.is_end_stream() {
             while let Some(chunk_res) = recv_stream.data().await {
                 match chunk_res {
                     Ok(chunk) => {
                         let clen = chunk.len();
-                        if body_buf.len().saturating_add(clen) > config.max_body_bytes {
+                        if body_buf.len().saturating_add(clen) > task_ctx.config.max_body_bytes {
                             too_large = true;
                             break;
                         }
@@ -135,42 +201,226 @@ pub async fn serve_h2_connection<S, D>(
                     Err(_) => return,
                 }
             }
+        }
+        if too_large {
+            send_h2_413(respond);
+            return;
+        }
 
-            if too_large {
-                let mut resp = http::Response::new(());
-                *resp.status_mut() = http::StatusCode::PAYLOAD_TOO_LARGE;
-                if let Ok(mut send) = respond.send_response(resp, false) {
-                    let _ = send.send_data(Bytes::from_static(b"Payload Too Large"), true);
+        let (http_resp, resp_body) = dispatch_http_request(
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            body_buf,
+            &task_ctx.peer_ip,
+            &task_ctx.router,
+            &task_ctx.middlewares,
+            &task_ctx.dispatcher,
+            &task_ctx.date_cache,
+            task_ctx.alt_svc_hv.as_ref(),
+        )
+        .await;
+
+        send_h2_response(respond, http_resp, resp_body);
+    });
+}
+
+/// High-throughput zero-spawn batched HTTP/2 server connection loop
+/// (works over both TLS ALPN `h2` and cleartext `h2c`).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_h2_connection<S, D>(
+    io: S,
+    peer_ip: String,
+    router: Arc<AppRouter>,
+    middlewares: Arc<NativeMiddlewareStack>,
+    dispatcher: Arc<D>,
+    date_cache: Arc<DateCache>,
+    config: Arc<ServerConfig>,
+    alt_svc_hv: Option<HeaderValue>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: RequestDispatcher,
+{
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(2048)
+        .max_frame_size(65536)
+        .max_send_buffer_size(2 * 1024 * 1024)
+        .initial_window_size(2 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024);
+
+    let mut conn = match builder.handshake(io).await {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    let ctx = Arc::new(ConnCtx {
+        peer_ip,
+        router,
+        middlewares,
+        dispatcher,
+        date_cache,
+        config,
+        alt_svc_hv,
+    });
+
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<(u32, HttpResponse)>();
+    let mut slots: Vec<Option<PendingH2Slot>> = Vec::with_capacity(64);
+    let mut free_slots: Vec<u32> = Vec::with_capacity(64);
+    let mut in_flight: usize = 0;
+    let mut done_buf: Vec<(u32, HttpResponse)> = Vec::with_capacity(128);
+    let mut local_pending: Vec<PendingRequest> = Vec::with_capacity(128);
+    let mut accept_done = false;
+    let mut shutting_down = false;
+    let mut shutdown_fut = Box::pin(shutdown.changed());
+
+    std::future::poll_fn(|cx| {
+        for _iter in 0..8 {
+            if !shutting_down {
+                if let Poll::Ready(_) = shutdown_fut.as_mut().poll(cx) {
+                    shutting_down = true;
+                    conn.graceful_shutdown();
                 }
-                return;
             }
 
-            let (http_resp, resp_body) = dispatch_http_request(
-                parts.method.as_str(),
-                &parts.uri,
-                &parts.headers,
-                body_buf,
-                &peer_ip,
-                &router,
-                &middlewares,
-                &dispatcher,
-                &date_cache,
-                alt_svc_value.as_deref(),
-            )
-            .await;
+            let mut made_progress = false;
 
-            if resp_body.is_empty() {
-                let _ = respond.send_response(http_resp, true);
-            } else if let Ok(mut send) = respond.send_response(http_resp, false) {
-                let _ = send.send_data(resp_body, true);
+            // 1. Drain completed JS responses and queue them into h2 BEFORE polling `conn`
+            //    so `conn.poll_accept` / `poll_closed` flushes the whole batch in one TLS/TCP write!
+            done_buf.clear();
+            if let Poll::Ready(n) = resp_rx.poll_recv_many(cx, &mut done_buf, 128) {
+                if n > 0 {
+                    made_progress = true;
+                    for (slot_idx, http_resp) in done_buf.drain(..) {
+                        if let Some(slot) =
+                            slots.get_mut(slot_idx as usize).and_then(|s| s.take())
+                        {
+                            free_slots.push(slot_idx);
+                            in_flight -= 1;
+                            let (resp_head, resp_body) = finalize_http_response(
+                                http_resp,
+                                &slot.ctx,
+                                &ctx.middlewares,
+                                &ctx.date_cache,
+                                ctx.alt_svc_hv.as_ref(),
+                            );
+                            send_h2_response(slot.respond, resp_head, resp_body);
+                        }
+                    }
+                }
             }
-        });
-    }
+
+            // 2. Drive h2 connection (flushes queued responses + accepts up to 128 new requests!)
+            if !accept_done {
+                let mut accepted = 0usize;
+                while accepted < 128 {
+                    match conn.poll_accept(cx) {
+                        Poll::Ready(Some(Ok((req, respond)))) => {
+                            made_progress = true;
+                            accepted += 1;
+                            let (parts, mut recv_stream) = req.into_parts();
+                            if recv_stream.is_end_stream() {
+                                enqueue_inline_h2_request(
+                                    parts,
+                                    Vec::new(),
+                                    respond,
+                                    &ctx,
+                                    &resp_tx,
+                                    &mut slots,
+                                    &mut free_slots,
+                                    &mut in_flight,
+                                    &mut local_pending,
+                                );
+                            } else {
+                                // Fast path for single-packet POST/PUT bodies (JSON/form/etc.)
+                                match recv_stream.poll_data(cx) {
+                                    Poll::Ready(Some(Ok(chunk))) if recv_stream.is_end_stream() => {
+                                        let clen = chunk.len();
+                                        let _ = recv_stream.flow_control().release_capacity(clen);
+                                        if clen > ctx.config.max_body_bytes {
+                                            send_h2_413(respond);
+                                        } else {
+                                            enqueue_inline_h2_request(
+                                                parts,
+                                                chunk.to_vec(),
+                                                respond,
+                                                &ctx,
+                                                &resp_tx,
+                                                &mut slots,
+                                                &mut free_slots,
+                                                &mut in_flight,
+                                                &mut local_pending,
+                                            );
+                                        }
+                                    }
+                                    Poll::Ready(None) => {
+                                        enqueue_inline_h2_request(
+                                            parts,
+                                            Vec::new(),
+                                            respond,
+                                            &ctx,
+                                            &resp_tx,
+                                            &mut slots,
+                                            &mut free_slots,
+                                            &mut in_flight,
+                                            &mut local_pending,
+                                        );
+                                    }
+                                    Poll::Ready(Some(Ok(chunk))) => {
+                                        spawn_h2_body_task(
+                                            Arc::clone(&ctx),
+                                            parts,
+                                            recv_stream,
+                                            Some(chunk),
+                                            respond,
+                                        );
+                                    }
+                                    Poll::Pending => {
+                                        spawn_h2_body_task(
+                                            Arc::clone(&ctx),
+                                            parts,
+                                            recv_stream,
+                                            None,
+                                            respond,
+                                        );
+                                    }
+                                    Poll::Ready(Some(Err(_))) => {}
+                                }
+                            }
+                        }
+                        Poll::Ready(Some(Err(_))) => return Poll::Ready(()),
+                        Poll::Ready(None) => {
+                            accept_done = true;
+                            made_progress = true;
+                            break;
+                        }
+                        Poll::Pending => break,
+                    }
+                }
+                if !local_pending.is_empty() {
+                    ctx.dispatcher.enqueue_many(&mut local_pending);
+                }
+            } else {
+                match conn.poll_closed(cx) {
+                    Poll::Ready(_) => return Poll::Ready(()),
+                    Poll::Pending => {}
+                }
+            }
+
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+
+        // Cooperative yield after 8 consecutive active iterations so other tasks stay responsive
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Handles a plain TCP connection when cleartext HTTP/2 (`h2c` prior knowledge) is enabled.
-/// Peeks the first bytes to seamlessly route `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` to HTTP/2
-/// and all other connections to the zero-copy HTTP/1.1 parser.
 #[allow(clippy::too_many_arguments)]
 async fn handle_cleartext_h2c_or_h1<D: RequestDispatcher>(
     mut stream: TcpStream,
@@ -186,7 +436,6 @@ async fn handle_cleartext_h2c_or_h1<D: RequestDispatcher>(
     let mut tmp = [0u8; 64];
     let timeout = std::time::Duration::from_millis(config.keep_alive_timeout_ms);
 
-    // Read until we have either confirmed/rejected the 24-byte HTTP/2 preface
     while prefix.len() < H2_PREFACE.len() {
         let n = match tokio::time::timeout(timeout, stream.read(&mut tmp)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
@@ -195,7 +444,6 @@ async fn handle_cleartext_h2c_or_h1<D: RequestDispatcher>(
         prefix.extend_from_slice(&tmp[..n]);
         let cmp_len = prefix.len().min(H2_PREFACE.len());
         if &prefix[..cmp_len] != &H2_PREFACE[..cmp_len] {
-            // Definitely HTTP/1.1 — dispatch immediately without waiting for more bytes!
             let prefixed = PrefixedStream::new(prefix, stream);
             handle_http1_connection(
                 prefixed,
@@ -239,7 +487,7 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
     config: Arc<ServerConfig>,
     tls_acceptor: Option<TlsAcceptor>,
     enable_h2c: bool,
-    alt_svc_value: Option<Arc<str>>,
+    alt_svc_hv: Option<HeaderValue>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -255,7 +503,7 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
                         let date_cache = Arc::clone(&date_cache);
                         let config = Arc::clone(&config);
                         let conn_shutdown = shutdown.clone();
-                        let alt_svc_value = alt_svc_value.clone();
+                        let alt_svc_hv = alt_svc_hv.clone();
 
                         if let Some(ref acceptor) = tls_acceptor {
                             let acceptor = acceptor.clone();
@@ -279,7 +527,7 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
                                         dispatcher,
                                         date_cache,
                                         config,
-                                        alt_svc_value,
+                                        alt_svc_hv,
                                         conn_shutdown,
                                     )
                                     .await;
@@ -341,7 +589,8 @@ pub async fn run_tcp_server<D: RequestDispatcher>(
     }
 }
 
-/// Binds a UDP socket for HTTP/3 (QUIC) on the exact same `SocketAddr` as TCP.
+/// Binds a UDP socket for HTTP/3 (QUIC) on the exact same `SocketAddr` as TCP,
+/// with enlarged socket buffers and optional `SO_REUSEPORT` for parallel QUIC endpoint scaling.
 pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<std::net::UdpSocket, String> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
@@ -361,6 +610,9 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<std::net::U
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
+    // Best-effort enlarged UDP buffers to prevent burst drops under high QUIC concurrency
+    let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
     socket
         .set_nonblocking(true)
         .map_err(|e| format!("Failed to set nonblocking on UDP socket: {e}"))?;
@@ -368,137 +620,4 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<std::net::U
         .bind(&addr.into())
         .map_err(|e| format!("Failed to bind UDP socket {addr} for HTTP/3: {e}"))?;
     Ok(socket.into())
-}
-
-/// Runs the native Rust HTTP/3 (QUIC) server over UDP using `quinn` + `h3`.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_h3_server<D: RequestDispatcher>(
-    udp_socket: std::net::UdpSocket,
-    quic_config: quinn::ServerConfig,
-    router: Arc<AppRouter>,
-    middlewares: Arc<NativeMiddlewareStack>,
-    dispatcher: Arc<D>,
-    date_cache: Arc<DateCache>,
-    config: Arc<ServerConfig>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let endpoint = match quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(quic_config),
-        udp_socket,
-        Arc::new(quinn::TokioRuntime),
-    ) {
-        Ok(ep) => ep,
-        Err(_) => return,
-    };
-
-    loop {
-        let incoming = tokio::select! {
-            inc = endpoint.accept() => inc,
-            _ = shutdown.changed() => {
-                endpoint.close(0u32.into(), b"shutdown");
-                break;
-            }
-        };
-
-        let Some(connecting) = incoming else {
-            break;
-        };
-
-        let router = Arc::clone(&router);
-        let middlewares = Arc::clone(&middlewares);
-        let dispatcher = Arc::clone(&dispatcher);
-        let date_cache = Arc::clone(&date_cache);
-        let config = Arc::clone(&config);
-        let mut conn_shutdown = shutdown.clone();
-
-        tokio::spawn(async move {
-            let conn = match connecting.await {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            let peer_ip = conn.remote_address().ip().to_string();
-            let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-                match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
-                    Ok(c) => c,
-                    Err(_) => return,
-                };
-
-            loop {
-                let resolver_res = tokio::select! {
-                    r = h3_conn.accept() => r,
-                    _ = conn_shutdown.changed() => {
-                        let _ = h3_conn.shutdown(0).await;
-                        break;
-                    }
-                };
-
-                let Ok(Some(resolver)) = resolver_res else {
-                    break;
-                };
-
-                let peer_ip = peer_ip.clone();
-                let router = Arc::clone(&router);
-                let middlewares = Arc::clone(&middlewares);
-                let dispatcher = Arc::clone(&dispatcher);
-                let date_cache = Arc::clone(&date_cache);
-                let config = Arc::clone(&config);
-
-                tokio::spawn(async move {
-                    let Ok((req, mut stream)) = resolver.resolve_request().await else {
-                        return;
-                    };
-
-                    let (parts, _) = req.into_parts();
-                    let mut body_buf = Vec::new();
-                    let mut too_large = false;
-
-                    while let Ok(Some(mut chunk)) = stream.recv_data().await {
-                        let rem = chunk.remaining();
-                        if body_buf.len().saturating_add(rem) > config.max_body_bytes {
-                            too_large = true;
-                            break;
-                        }
-                        while chunk.has_remaining() {
-                            let s = chunk.chunk();
-                            body_buf.extend_from_slice(s);
-                            let n = s.len();
-                            chunk.advance(n);
-                        }
-                    }
-
-                    if too_large {
-                        let mut resp = http::Response::new(());
-                        *resp.status_mut() = http::StatusCode::PAYLOAD_TOO_LARGE;
-                        if stream.send_response(resp).await.is_ok() {
-                            let _ = stream.send_data(Bytes::from_static(b"Payload Too Large")).await;
-                            let _ = stream.finish().await;
-                        }
-                        return;
-                    }
-
-                    let (http_resp, resp_body) = dispatch_http_request(
-                        parts.method.as_str(),
-                        &parts.uri,
-                        &parts.headers,
-                        body_buf,
-                        &peer_ip,
-                        &router,
-                        &middlewares,
-                        &dispatcher,
-                        &date_cache,
-                        None,
-                    )
-                    .await;
-
-                    if stream.send_response(http_resp).await.is_ok() {
-                        if !resp_body.is_empty() {
-                            let _ = stream.send_data(resp_body).await;
-                        }
-                        let _ = stream.finish().await;
-                    }
-                });
-            }
-        });
-    }
 }
