@@ -27,12 +27,16 @@ import {
   createCsrfMiddleware,
   createEtagMiddleware,
   createLoggerMiddleware,
+  createRateLimitMiddleware,
   createTimeoutMiddleware,
 } from './middlewares.js';
 import {
   compileInMemoryMatcher,
+  createInMemoryNativeState,
   resolveClientIp,
+  runInMemoryNativeMiddlewares,
   tryServeStaticInMemory,
+  type InMemoryNativeState,
   type StoredStaticMount,
 } from './in-memory.js';
 import {
@@ -46,6 +50,7 @@ import {
   FLAG_NEEDS_PARAMS,
   FLAG_NEEDS_PATH,
   FLAG_NEEDS_QUERY,
+  FLAG_STREAM_BODY,
   IN_CT_BINARY,
   IN_CT_FORM_URLENC,
   IN_CT_JSON,
@@ -57,6 +62,7 @@ import {
   MAX_BATCH,
   NOT_FOUND_ROUTE_ID,
   REQ_FLAG_BODY_OVERFLOW,
+  REQ_FLAG_BODY_STREAM,
   REQ_FLAG_BODY_VALIDATED,
   REQ_META_STRIDE,
   RES_META_STRIDE,
@@ -376,9 +382,14 @@ function detectHandlerFlags(
 ): number {
   let flags = 0;
   if (paramCount > 0 || schemas?.params) flags |= FLAG_NEEDS_PARAMS;
+  if (schemas?.params) flags |= FLAG_NEEDS_PARAMS;
   if (schemas?.query) flags |= FLAG_NEEDS_QUERY;
   if (schemas?.headers) flags |= FLAG_NEEDS_HEADERS;
-  if (schemas?.body) flags |= FLAG_NEEDS_BODY;
+  if (schemas?.streamBody) {
+    flags |= FLAG_STREAM_BODY;
+  } else if (schemas?.body) {
+    flags |= FLAG_NEEDS_BODY;
+  }
 
   if (handler.length === 0) {
     return flags;
@@ -393,7 +404,11 @@ function detectHandlerFlags(
   if (src.includes('headers') || src.includes('reqHeader') || src.includes('cookie')) {
     flags |= FLAG_NEEDS_HEADERS;
   }
-  if (src.includes('body')) flags |= FLAG_NEEDS_BODY;
+  if (src.includes('bodyStream')) {
+    flags |= FLAG_STREAM_BODY;
+  } else if (src.includes('body')) {
+    flags |= FLAG_NEEDS_BODY;
+  }
   if (src.includes('path')) flags |= FLAG_NEEDS_PATH;
 
   // Conservative fallback if handler forwards context to an external function
@@ -458,11 +473,15 @@ export class Rpp<
     handlerOrOptions?: WasmHandlerFn<any> | WasmMiddlewareOptions<any>;
   }> = [];
   private corsConfigJson: string | null = null;
+  private corsOptions: CorsMiddlewareOptions | null = null;
   private securityHeadersJson: string | null = null;
+  private securityHeaderPairs: Array<[string, string]> | null = null;
   private rateLimitConfig: RateLimitOptions | null = null;
   private compressionConfig: CompressionOptions | null = null;
   private requestIdHeader: string | null = null;
   private jwtAuthConfigJson: string | null = null;
+  private jwtAuthOptions: JwtMiddlewareOptions | null = null;
+  private inMemoryNativeState: InMemoryNativeState | null = null;
   private errorHandler: ErrorHandler<TVariables> | null = null;
   private notFoundHandler: NotFoundHandler<TVariables> | null = null;
   private readonly readyHooks: LifecycleHook[] = [];
@@ -541,6 +560,7 @@ export class Rpp<
       credentials: options.credentials ?? false,
       max_age: options.maxAge,
     };
+    this.corsOptions = options;
     this.corsConfigJson = JSON.stringify(payload);
     return this;
   }
@@ -574,6 +594,7 @@ export class Rpp<
         pairs.push([k.toLowerCase(), v]);
       }
     }
+    this.securityHeaderPairs = pairs;
     this.securityHeadersJson = JSON.stringify(pairs);
     return this;
   }
@@ -583,8 +604,15 @@ export class Rpp<
     return this.securityHeaders(options);
   }
 
-  /** Enables native Rust sharded rate limiter (`429 Too Many Requests` handled in Rust). */
+  /**
+   * Enables rate limiting:
+   * - Default (no custom `store`/`keyGenerator`): zero-JS-wakeup 64-shard native Rust rate limiter.
+   * - With `store` (e.g. `createRedisRateLimitStore(redis)`) or `keyGenerator`: distributed JS middleware.
+   */
   rateLimit(options: RateLimitOptions): this {
+    if (options.store || options.keyGenerator) {
+      return this.use(createRateLimitMiddleware(options));
+    }
     this.rateLimitConfig = options;
     return this;
   }
@@ -716,6 +744,7 @@ export class Rpp<
    */
   jwt(options: JwtMiddlewareOptions): this {
     const publicKey = 'publicKey' in options ? normalizeJwtKey(options.publicKey) : undefined;
+    this.jwtAuthOptions = options;
     this.jwtAuthConfigJson = JSON.stringify({
       secret: 'secret' in options ? options.secret : undefined,
       public_key: publicKey ?? undefined,
@@ -1346,7 +1375,7 @@ export class Rpp<
     let bodySchemaJson: string | null = null;
     const allowNative =
       (schemas?.nativeValidation ?? this.serverOptions.nativeValidation ?? true) === true;
-    if (allowNative && schemas?.body && isRppSchema(schemas.body)) {
+    if (allowNative && !schemas?.streamBody && schemas?.body && isRppSchema(schemas.body)) {
       const ir = schemas.body.toNativeIR();
       if (ir !== null) {
         bodySchemaJson = JSON.stringify(ir);
@@ -1471,6 +1500,8 @@ export class Rpp<
     const native = new binding.NativeServer(
       this.serverOptions.maxBodyBytes ?? null,
       this.serverOptions.keepAliveTimeoutMs ?? null,
+      this.serverOptions.headerTimeoutMs ?? null,
+      this.serverOptions.bodyTimeoutMs ?? null,
     );
 
     if (this.corsConfigJson !== null) {
@@ -2369,13 +2400,35 @@ export class Rpp<
         const clientIp =
           rawIp.length > 0 || trustProxy ? resolveClientIp(rawIp, headers, trustProxy) : '';
 
-        // Extract body (supports JSON, TOML, URL-encoded form, multipart/form-data, binary, text)
+        // Extract body (supports JSON, TOML, URL-encoded form, multipart/form-data, binary, text, or streaming uploads)
         let body: any = undefined;
         const bodyValidatedInRust = (rflags & REQ_FLAG_BODY_VALIDATED) !== 0;
         const bodyOverflow = (rflags & REQ_FLAG_BODY_OVERFLOW) !== 0;
+        const hasBodyStream = (rflags & REQ_FLAG_BODY_STREAM) !== 0;
         const inCt = (rflags >>> 8) & 0xf;
         const bOff = reqMeta[base + 11]!;
         const bLen = reqMeta[base + 12]!;
+
+        const createNativeBodyStream = (id: number): ReadableStream<Uint8Array> =>
+          new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              try {
+                const chunk = await native.readBodyChunk(id);
+                if (chunk === null) {
+                  controller.close();
+                } else {
+                  controller.enqueue(
+                    new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+                  );
+                }
+              } catch (err) {
+                controller.error(err);
+              }
+            },
+            cancel() {
+              native.cancelBodyStream(id);
+            },
+          });
 
         const decodeNonJsonBody = (rawBuf: Buffer): boolean => {
           try {
@@ -2624,6 +2677,9 @@ export class Rpp<
                   clientIp,
                 );
                 attachAbortWatcher(ctx, reqId);
+                if (hasBodyStream) {
+                  ctx._bodyStreamFactory = () => createNativeBodyStream(reqId);
+                }
                 try {
                   const res = hasRouteMw
                     ? runWithMiddleware(routeMws, ctx, route.handler)
@@ -2660,9 +2716,9 @@ export class Rpp<
           }
         }
 
-        // Execute route handler (reuse pooled RppContext on sync non-middleware hot path)
+        // Execute route handler (reuse pooled RppContext on sync non-middleware, non-streaming hot path)
         let ctx: RppContext;
-        if (!hasRouteMw) {
+        if (!hasRouteMw && !hasBodyStream) {
           if (pooledCtx !== null) {
             ctx = pooledCtx._reset(
               method,
@@ -2703,6 +2759,9 @@ export class Rpp<
           );
         }
         attachAbortWatcher(ctx, reqId);
+        if (hasBodyStream) {
+          ctx._bodyStreamFactory = () => createNativeBodyStream(reqId);
+        }
         try {
           const result = hasRouteMw
             ? runWithMiddleware(routeMws, ctx, route.handler)
@@ -2960,6 +3019,30 @@ export class Rpp<
     const rawIp = init?.remoteAddress ?? '127.0.0.1';
     const clientIp = resolveClientIp(rawIp, headers, this.serverOptions.trustProxy);
 
+    // Run native Rust middleware equivalents (requestId, cors, helmet, rateLimit, jwt) for full parity!
+    if (this.inMemoryNativeState === null) {
+      this.inMemoryNativeState = createInMemoryNativeState();
+    }
+    const nativeMw = runInMemoryNativeMiddlewares(
+      {
+        cors: this.corsOptions,
+        securityHeaders: this.securityHeaderPairs,
+        requestIdHeader: this.requestIdHeader,
+        rateLimit: this.rateLimitConfig,
+        jwt: this.jwtAuthOptions,
+      },
+      this.inMemoryNativeState,
+      method,
+      path,
+      headers,
+      clientIp,
+    );
+    if (nativeMw.earlyResponse) {
+      return nativeMw.earlyResponse;
+    }
+    const finalizeInMemory = nativeMw.applyResponseHeaders;
+    const jwtClaims = nativeMw.jwtClaims;
+
     // Find best matching route (static > dynamic > wildcard, matching Rust radix priority)
     let matchedRoute: InternalRoute | null = null;
     let matchedParams: Record<string, string | undefined> = {};
@@ -2984,7 +3067,7 @@ export class Rpp<
     // Try static mounts if no API route matched
     if (!matchedRoute && this.staticMounts.length > 0) {
       const staticRes = tryServeStaticInMemory(this.staticMounts, method, path, headers);
-      if (staticRes) return staticRes;
+      if (staticRes) return finalizeInMemory(staticRes);
     }
 
     const buildWebResponse = (
@@ -3180,7 +3263,7 @@ export class Rpp<
     };
 
     if (!matchedRoute) {
-      const ctx = new RppContext(method, path, {}, query, headers, undefined, 404, undefined, clientIp);
+      const ctx = new RppContext(method, path, {}, query, headers, undefined, 404, jwtClaims, clientIp);
       const mws = this.middlewareEntries
         .filter((e) => matchesMiddlewareScope(e.prefix, path))
         .map((e) => e.mw);
@@ -3189,15 +3272,16 @@ export class Rpp<
           ? (c: RppContext) => this.notFoundHandler!(c)
           : (c: RppContext) => c.json({ error: 'Not Found' }, 404);
         const res = mws.length > 0 ? await runMwChain(mws, ctx, nf) : await nf(ctx);
-        return serializeToResponse(res, ctx, null, 404);
+        return finalizeInMemory(await serializeToResponse(res, ctx, null, 404));
       } catch (err) {
-        return handleErr(err, ctx);
+        return finalizeInMemory(await handleErr(err, ctx));
       }
     }
 
-    // Parse body if present
+    // Parse body if present (skip buffering for streaming body routes so c.bodyStream() reads req.body directly!)
+    const isStreamBodyRoute = (matchedRoute.flags & FLAG_STREAM_BODY) !== 0;
     let body: any = undefined;
-    if (method !== 'GET' && method !== 'HEAD') {
+    if (!isStreamBodyRoute && method !== 'GET' && method !== 'HEAD') {
       const ab = await req.arrayBuffer();
       const rawBuf = Buffer.from(ab);
       const ctHeader = (headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
@@ -3220,16 +3304,18 @@ export class Rpp<
             body = JSON.parse(txt);
           } catch (err) {
             if (matchedRoute.bodyValidator) {
-              return buildWebResponse(
-                400,
-                CT_JSON,
-                formatIssuesJson([
-                  {
-                    message:
-                      err instanceof Error ? `Invalid JSON: ${err.message}` : 'Invalid JSON',
-                  },
-                ]),
-                '',
+              return finalizeInMemory(
+                buildWebResponse(
+                  400,
+                  CT_JSON,
+                  formatIssuesJson([
+                    {
+                      message:
+                        err instanceof Error ? `Invalid JSON: ${err.message}` : 'Invalid JSON',
+                    },
+                  ]),
+                  '',
+                ),
               );
             }
             body = txt;
@@ -3263,7 +3349,7 @@ export class Rpp<
       ] as const) {
         const res = await validateOne(v, raw);
         if (!res.ok) {
-          return buildWebResponse(400, CT_JSON, formatIssuesJson(res.issues), '');
+          return finalizeInMemory(buildWebResponse(400, CT_JSON, formatIssuesJson(res.issues), ''));
         }
         assign(res.value);
       }
@@ -3277,9 +3363,18 @@ export class Rpp<
       headersVal,
       bodyVal,
       matchedRoute.defaultStatus,
-      undefined,
+      jwtClaims,
       clientIp,
     );
+    if (isStreamBodyRoute) {
+      ctx._bodyStreamFactory = () =>
+        req.body ??
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        });
+    }
     const reqSignal = init?.signal ?? req.signal;
     if (reqSignal) {
       if (reqSignal.aborted) {
@@ -3303,9 +3398,11 @@ export class Rpp<
         mws.length > 0
           ? await runMwChain(mws, ctx, matchedRoute.handler)
           : await matchedRoute.handler(ctx);
-      return serializeToResponse(res, ctx, matchedRoute.stringify, matchedRoute.defaultStatus);
+      return finalizeInMemory(
+        await serializeToResponse(res, ctx, matchedRoute.stringify, matchedRoute.defaultStatus),
+      );
     } catch (err) {
-      return handleErr(err, ctx);
+      return finalizeInMemory(await handleErr(err, ctx));
     }
   }
 }
@@ -3351,7 +3448,14 @@ export async function fetchHttp3(
         ? options.ca
         : Buffer.from(options.ca).toString('utf8');
 
-  const raw = await binding.h3Request(url, options.method ?? 'GET', headersJson, bodyBuf, caPem);
+  const raw = await binding.h3Request(
+    url,
+    options.method ?? 'GET',
+    headersJson,
+    bodyBuf,
+    caPem,
+    options.timeoutMs ?? null,
+  );
   const headers: Record<string, string> = {};
   for (const pair of raw.headers) {
     const k = pair[0]?.toLowerCase();

@@ -13,8 +13,8 @@ mod ws;
 use crate::h2_h3::{bind_udp_socket, run_tcp_server};
 use crate::h3_native::run_native_h3_server;
 use crate::http::{
-    bind_listener, DateCache, HttpResponse, PendingRequest, RequestDispatcher, ResponseSink,
-    ServerConfig, SmallBytes, CT_JSON,
+    bind_listener, BodyStreamRx, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
+    ResponseSink, ServerConfig, SmallBytes, CT_JSON,
 };
 use crate::jwt::{sign_cookie_value, verify_cookie_value, JwtAlg, JwtEngine};
 use crate::middleware::{
@@ -45,6 +45,7 @@ const RES_META_STRIDE: usize = 6;
 
 const REQ_FLAG_BODY_VALIDATED: u32 = 1 << 0;
 const REQ_FLAG_BODY_OVERFLOW: u32 = 1 << 1;
+const REQ_FLAG_BODY_STREAM: u32 = 1 << 2;
 
 struct SharedBuffers {
     req_meta_ptr: *mut u32,
@@ -78,6 +79,7 @@ struct BridgeState {
     async_pending: Mutex<HashMap<u32, ResponseSink>>,
     active_streams: Mutex<HashMap<u32, mpsc::UnboundedSender<Option<Vec<u8>>>>>,
     overflow_bodies: Mutex<HashMap<u32, Vec<u8>>>,
+    body_streams: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<BodyStreamRx>>>>,
     abort_watchers: Mutex<Vec<u32>>,
     has_abort_watchers: AtomicBool,
     abort_notify: Notify,
@@ -303,8 +305,15 @@ unsafe extern "C" fn call_js_batch(
                 (0, 0)
             };
 
-            // Pack body (with overflow map fallback for huge payloads > remaining scratch space)
-            let (body_off, body_len) = if let Some(b) = req.body.take() {
+            // Pack body (or register streaming request body channel)
+            let (body_off, body_len) = if let Some(body_rx) = req.body_stream.take() {
+                rflags |= REQ_FLAG_BODY_STREAM;
+                state
+                    .body_streams
+                    .lock()
+                    .insert(req_id, Arc::new(tokio::sync::Mutex::new(body_rx)));
+                (0, 0)
+            } else if let Some(b) = req.body.take() {
                 if b.is_empty() {
                     (0, 0)
                 } else if byte_cursor + b.len() <= req_bytes_len {
@@ -717,12 +726,19 @@ pub struct NativeServer {
     runtime: Option<tokio::runtime::Runtime>,
     max_body_bytes: usize,
     keep_alive_timeout_ms: u64,
+    header_timeout_ms: u64,
+    body_timeout_ms: u64,
 }
 
 #[napi]
 impl NativeServer {
     #[napi(constructor)]
-    pub fn new(max_body_bytes: Option<u32>, keep_alive_timeout_ms: Option<u32>) -> Self {
+    pub fn new(
+        max_body_bytes: Option<u32>,
+        keep_alive_timeout_ms: Option<u32>,
+        header_timeout_ms: Option<u32>,
+        body_timeout_ms: Option<u32>,
+    ) -> Self {
         let cfg = ServerConfig::default();
         Self {
             router: Some(AppRouter::new()),
@@ -738,6 +754,12 @@ impl NativeServer {
             keep_alive_timeout_ms: keep_alive_timeout_ms
                 .map(|v| v as u64)
                 .unwrap_or(cfg.keep_alive_timeout_ms),
+            header_timeout_ms: header_timeout_ms
+                .map(|v| v as u64)
+                .unwrap_or(cfg.header_timeout_ms),
+            body_timeout_ms: body_timeout_ms
+                .map(|v| v as u64)
+                .unwrap_or(cfg.body_timeout_ms),
         }
     }
 
@@ -1071,6 +1093,7 @@ impl NativeServer {
             async_pending: Mutex::new(HashMap::new()),
             active_streams: Mutex::new(HashMap::new()),
             overflow_bodies: Mutex::new(HashMap::new()),
+            body_streams: Mutex::new(HashMap::new()),
             abort_watchers: Mutex::new(Vec::new()),
             has_abort_watchers: AtomicBool::new(false),
             abort_notify: Notify::new(),
@@ -1173,6 +1196,8 @@ impl NativeServer {
         let config = Arc::new(ServerConfig {
             max_body_bytes: self.max_body_bytes,
             keep_alive_timeout_ms: self.keep_alive_timeout_ms,
+            header_timeout_ms: self.header_timeout_ms,
+            body_timeout_ms: self.body_timeout_ms,
             alt_svc_header: alt_svc_h1_line,
         });
 
@@ -1365,6 +1390,7 @@ impl NativeServer {
                 bridge.has_abort_watchers.store(false, Ordering::Release);
             }
         }
+        bridge.body_streams.lock().remove(&req_id);
         let tx = bridge.async_pending.lock().remove(&req_id);
         let Some(tx) = tx else {
             return;
@@ -1648,6 +1674,44 @@ impl NativeServer {
     }
 
     #[napi]
+    pub fn read_body_chunk(&self, env: Env, req_id: u32) -> Result<napi::JsObject> {
+        let Some(ref bridge) = self.bridge else {
+            return env.execute_tokio_future(async { Ok(None) }, |_, v: Option<Vec<u8>>| {
+                Ok(v.map(Buffer::from))
+            });
+        };
+        let rx_opt = bridge.body_streams.lock().get(&req_id).cloned();
+        let bridge_clone = Arc::clone(bridge);
+        env.execute_tokio_future(
+            async move {
+                let Some(rx_mutex) = rx_opt else {
+                    return Ok(None);
+                };
+                let next = rx_mutex.lock().await.recv().await;
+                match next {
+                    Some(Ok(bytes)) => Ok(Some(bytes)),
+                    Some(Err(msg)) => {
+                        bridge_clone.body_streams.lock().remove(&req_id);
+                        Err(Error::from_reason(msg))
+                    }
+                    None => {
+                        bridge_clone.body_streams.lock().remove(&req_id);
+                        Ok(None)
+                    }
+                }
+            },
+            |_, maybe_bytes: Option<Vec<u8>>| Ok(maybe_bytes.map(Buffer::from)),
+        )
+    }
+
+    #[napi]
+    pub fn cancel_body_stream(&self, req_id: u32) {
+        if let Some(ref bridge) = self.bridge {
+            bridge.body_streams.lock().remove(&req_id);
+        }
+    }
+
+    #[napi]
     pub fn close(&mut self, env: Env) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
@@ -1657,6 +1721,7 @@ impl NativeServer {
         }
         if let Some(bridge) = self.bridge.take() {
             bridge.closed.store(true, Ordering::Release);
+            bridge.body_streams.lock().clear();
             bridge.rewake.notify_one();
             bridge.abort_notify.notify_one();
             {
@@ -1724,6 +1789,7 @@ pub async fn h3_request(
     headers_json: Option<String>,
     body: Option<Buffer>,
     ca_pem: Option<String>,
+    timeout_ms: Option<u32>,
 ) -> Result<H3ResponseObj> {
     ensure_crypto_provider();
 
@@ -1826,44 +1892,63 @@ pub async fn h3_request(
         .await
         .map_err(|e| Error::from_reason(format!("HTTP/3 finish failed: {e}")))?;
 
-    let resp = stream
-        .recv_response()
-        .await
-        .map_err(|e| Error::from_reason(format!("HTTP/3 recv_response failed: {e}")))?;
+    let recv_future = async {
+        let resp = stream
+            .recv_response()
+            .await
+            .map_err(|e| Error::from_reason(format!("HTTP/3 recv_response failed: {e}")))?;
 
-    let status = resp.status().as_u16() as u32;
-    let headers: Vec<Vec<String>> = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            vec![
-                k.as_str().to_string(),
-                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            ]
-        })
-        .collect();
+        let status = resp.status().as_u16() as u32;
+        let headers: Vec<Vec<String>> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                vec![
+                    k.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                ]
+            })
+            .collect();
 
-    let mut resp_body = Vec::new();
-    while let Some(mut chunk) = stream
-        .recv_data()
-        .await
-        .map_err(|e| Error::from_reason(format!("HTTP/3 recv_data failed: {e}")))?
-    {
-        while chunk.has_remaining() {
-            let s = chunk.chunk();
-            resp_body.extend_from_slice(s);
-            let n = s.len();
-            chunk.advance(n);
+        let mut resp_body = Vec::new();
+        while let Some(mut chunk) = stream
+            .recv_data()
+            .await
+            .map_err(|e| Error::from_reason(format!("HTTP/3 recv_data failed: {e}")))?
+        {
+            while chunk.has_remaining() {
+                let s = chunk.chunk();
+                resp_body.extend_from_slice(s);
+                let n = s.len();
+                chunk.advance(n);
+            }
         }
-    }
+        Ok::<H3ResponseObj, Error>(H3ResponseObj {
+            status,
+            headers,
+            body: Buffer::from(resp_body),
+        })
+    };
+
+    let result = if let Some(ms) = timeout_ms {
+        match tokio::time::timeout(std::time::Duration::from_millis(ms as u64), recv_future).await {
+            Ok(res) => res,
+            Err(_) => {
+                stream.stop_sending(0x10cu64.into()); // H3_REQUEST_CANCELLED
+                drop(stream);
+                drop(send_req);
+                endpoint.close(0u32.into(), b"timeout");
+                let _ = driver_handle.await;
+                return Err(Error::from_reason(format!("HTTP/3 request timed out after {ms}ms")));
+            }
+        }
+    } else {
+        recv_future.await
+    };
 
     drop(send_req);
     endpoint.close(0u32.into(), b"done");
     let _ = driver_handle.await;
 
-    Ok(H3ResponseObj {
-        status,
-        headers,
-        body: Buffer::from(resp_body),
-    })
+    result
 }

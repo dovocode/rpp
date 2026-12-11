@@ -4,11 +4,11 @@ Type-safe HTTP server for Node.js, Bun, and Deno powered by a Rust native HTTP/1
 
 ## Features
 
-- **Rust native HTTP/1.1, HTTP/2, HTTP/3 & WebSocket engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + zero-spawn batched `h2` + native RFC 9114/9204 HTTP/3 directly over `quinn` with `SO_REUSEPORT` UDP scaling + RFC 6455 WebSockets with Rust pub/sub), zero-copy `httparse` parsing, batched HTTP/1.1 pipelining (`enqueue_many`), Rust-native static file serving (`ETag`/`304`/`Range 206`/`.br`/`.zst`/`.gz`), Brotli/Zstd/Gzip/Deflate compression, native streaming & SSE across H1/H2/H3, and dual `matchit` radix-tree + zero-alloc constrained routing.
-- **Typed app composition, OpenAPI 3.1 & zero-port testing**: Sub-routers (`route`, `basePath`, `group`), path-scoped and per-route middleware (zero overhead on unrelated routes), typed `c.set`/`c.get`/`c.var` context variables, client IP resolution (`c.ip` + `trustProxy`), automatic OpenAPI 3.1 spec + interactive docs (`app.openapi`, `app.docs`), and Fetch-compatible in-memory testing (`app.request`).
+- **Rust native HTTP/1.1, HTTP/2, HTTP/3 & WebSocket engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + zero-spawn batched `h2` + native RFC 9114/9204 HTTP/3 directly over `quinn` with `SO_REUSEPORT` UDP scaling + RFC 6455 WebSockets with Rust pub/sub), zero-copy `httparse` parsing with Slowloris header/body timeouts and `Expect: 100-continue`, batched HTTP/1.1 pipelining (`enqueue_many`), Rust-native static file serving (`ETag`/`304`/`Range 206`/async large-file streaming/`.br`/`.zst`/`.gz`), Brotli/Zstd/Gzip/Deflate compression, native request/response streaming (`c.bodyStream()`, `c.stream()`, `c.sse()`) across H1/H2/H3, per-stream `c.signal` cancellation, and dual `matchit` radix-tree + zero-alloc constrained routing. Prebuilt binaries ship for Linux (`x64`/`arm64`, both glibc and Alpine `musl`), macOS (`arm64`), and Windows (`x64`).
+- **Typed app composition, OpenAPI 3.1 & zero-port testing**: Sub-routers (`route`, `basePath`, `group`), path-scoped and per-route middleware (zero overhead on unrelated routes), typed `c.set`/`c.get`/`c.var` context variables, client IP resolution (`c.ip` + `trustProxy`), automatic OpenAPI 3.1 spec (multi-status `responses`, per-route/global `security`) + interactive docs (`app.openapi`, `app.docs`), and Fetch-compatible in-memory testing (`app.request` / `createClient(app)`) with full `cors`/`helmet`/`jwt`/`rateLimit`/`requestId` parity.
 - **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are swapped in O(1) into pinned shared memory buffers and dispatched into V8 in a single lock-free N-API call per batch, with 96-byte inline zero-alloc responses, pooled synchronous contexts, JIT fixed-shape param factories, and full async `Promise` support.
 - **Standard Schema v1 (`@standard-schema/spec`)**: Pass `rpp/schema`, Zod, Valibot, ArkType, or any Standard Schema v1 validator (sync or async) for `params`, `query`, `headers`, `body`, and `response`.
-- **Benchmaxxed schema library (`rpp/schema`)**: Zod-like immutable API (`s.object`, `s.string`, `s.number`, `s.enum`, `s.array`, `s.tuple`, `s.record`, `s.union`, `s.discriminatedUnion`, `s.coerce.*`, `.optional()`, `.nullable()`, `.default()`, `.transform()`, `.refine()`) that JIT-compiles validators, error collectors, and fast JSON serializers (`stringify`) AND exports a declarative IR for native Rust body pre-validation.
+- **Benchmaxxed schema library (`rpp/schema`)**: Zod-like immutable API (`s.object`, `s.string`, `s.number`, `s.enum`, `s.array`, `s.tuple`, `s.record`, `s.union`, `s.discriminatedUnion`, `s.lazy`, `s.pipe`, `s.coerce.*`, `.optional()`, `.nullable()`, `.default()`, `.transform()`, `.pipe()`, `.brand()`, `.refine()`) that JIT-compiles validators, error collectors, and fast JSON serializers (`stringify`) AND exports a declarative IR for native Rust body pre-validation.
 - **End-to-end TypeScript inference**: Automatic path parameter extraction for multi-param, optional, regex-constrained, affix, and wildcard routes (`/orgs/:orgId/repos/:repoId`, `/archive/:year/:month?`, `/users/:id{[0-9]+}`, `/files/:name.json`, `/docs/*slug?`, `/assets/*`), schema-inferred handler contexts, compile-time response type checking, and a typed RPC client (`createClient<typeof app>`).
 
 ## Quick Start
@@ -213,11 +213,19 @@ const app = rpp<Vars>({ trustProxy: true })
 const api = rpp().basePath('/api/v1').get('/health', () => ({ ok: true }));
 ```
 
-### Streaming, SSE & Native Rust WebSockets
+### Streaming Uploads/Responses, SSE & Native Rust WebSockets
 
 ```ts
-const app = rpp()
-  // Native chunked / H2 / H3 streaming
+const app = rpp({ headerTimeoutMs: 15_000, bodyTimeoutMs: 30_000 })
+  // Stream arbitrarily large request bodies across HTTP/1.1, HTTP/2, HTTP/3, and app.request()
+  .post('/upload', { streamBody: true }, async (c) => {
+    let bytes = 0;
+    for await (const chunk of c.bodyStream()) {
+      bytes += chunk.byteLength;
+    }
+    return { bytes };
+  })
+  // Native chunked / H2 / H3 response streaming
   .get('/stream', (c) =>
     c.stream(async (w) => {
       w.writeln('chunk-1');
@@ -252,7 +260,7 @@ app.publish('general', 'Server maintenance in 5 minutes');
 ### Asymmetric JWT / JWKS, Lifecycle Hooks & Production Middlewares
 
 ```ts
-import { createClient, createJwksVerifier, rpp } from '@dovocode/rpp';
+import { createClient, createJwksVerifier, createRedisRateLimitStore, rpp } from '@dovocode/rpp';
 
 const jwks = createJwksVerifier({ uri: 'https://auth.example.com/.well-known/jwks.json', iss: 'https://auth.example.com' });
 
@@ -261,18 +269,20 @@ const app = rpp()
   .etag()
   .csrf({ origin: 'https://app.example.com' })
   .timeout(5000)
+  // Native Rust 64-shard rate limiter by default, or pass a distributed store (e.g. Redis):
+  .rateLimit({ max: 100, windowMs: 60_000, store: createRedisRateLimitStore(redisClient) })
   // Native Rust verification for RS256/384/512, ES256/384, EdDSA (PEM or JWK) and HS256/384/512
   .jwt({ alg: 'EdDSA', publicKey: process.env.JWT_PUBLIC_PEM!, exclude: ['/health'] })
   .onReady(() => console.log('Ready'))
   .onClose(() => console.log('Drained'))
   .get('/health', () => ({ ok: true }))
   .get('/search', async (c) => {
-    // Lazily bound AbortSignal aborts on client disconnect or app.timeout()
+    // Lazily bound AbortSignal aborts on H1 disconnect, H2 RST_STREAM, H3 STOP_SENDING, or app.timeout()
     const res = await fetch('https://upstream.internal/search', { signal: c.signal });
     return res.json();
   });
 
-// Zero-port typed in-memory client for tests (or pass a URL + custom fetch/headers/timeoutMs):
+// Zero-port typed in-memory client (runs cors, helmet, jwt, rateLimit, requestId, and routes in-process):
 const client = createClient(app, { headers: { authorization: 'Bearer ...' } });
 
 // Graceful shutdown: stops accepting new connections, sends H2/H3 GOAWAY, drains in-flight requests:
@@ -289,8 +299,12 @@ const app = rpp()
       summary: 'Create a user',
       tags: ['users'],
       status: 201,
+      security: [{ bearerAuth: [] }],
       body: s.object({ name: s.string().min(2), email: s.email() }),
-      response: s.object({ id: s.int(), name: s.string(), email: s.email() }),
+      responses: {
+        201: s.object({ id: s.int(), name: s.string(), email: s.email() }),
+        409: { description: 'Email already exists', schema: s.object({ error: s.string() }) },
+      },
     },
     (c) => ({ id: 1, ...c.body }),
   )

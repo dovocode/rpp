@@ -4,7 +4,7 @@ use crate::middleware::{
 };
 use crate::router::{
     method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_IP,
-    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS,
+    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, FLAG_STREAM_BODY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS,
     NOT_FOUND_ROUTE_ID,
 };
 use crate::ws::{upgrade_and_serve_websocket, WsHub};
@@ -140,11 +140,55 @@ impl HttpResponse {
     }
 }
 
+pub type BodyStreamRx = mpsc::Receiver<Result<Vec<u8>, String>>;
+
+/// Per-connection table tracking active HTTP/2 stream generations so individual
+/// `RST_STREAM` cancellations can be detected via `ResponseSink::is_closed()` with zero per-request allocs.
+pub struct H2SlotLiveSet {
+    gens: parking_lot::Mutex<Vec<u32>>,
+}
+
+impl H2SlotLiveSet {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            gens: parking_lot::Mutex::new(Vec::with_capacity(64)),
+        })
+    }
+
+    #[inline]
+    pub fn mark_live(&self, slot: u32, gen: u32) {
+        let mut g = self.gens.lock();
+        let idx = slot as usize;
+        if idx >= g.len() {
+            g.resize(idx + 1, 0);
+        }
+        g[idx] = gen;
+    }
+
+    #[inline]
+    pub fn mark_dead(&self, slot: u32, gen: u32) {
+        let mut g = self.gens.lock();
+        if let Some(entry) = g.get_mut(slot as usize) {
+            if *entry == gen {
+                *entry = 0;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_live(&self, slot: u32, gen: u32) -> bool {
+        let g = self.gens.lock();
+        g.get(slot as usize).copied().unwrap_or(0) == gen
+    }
+}
+
 pub enum ResponseSink {
     Oneshot(oneshot::Sender<HttpResponse>),
     Channel {
         slot: u32,
+        gen: u32,
         tx: mpsc::UnboundedSender<(u32, HttpResponse)>,
+        live: Arc<H2SlotLiveSet>,
     },
 }
 
@@ -155,7 +199,7 @@ impl ResponseSink {
             ResponseSink::Oneshot(tx) => {
                 let _ = tx.send(resp);
             }
-            ResponseSink::Channel { slot, tx } => {
+            ResponseSink::Channel { slot, tx, .. } => {
                 let _ = tx.send((slot, resp));
             }
         }
@@ -165,7 +209,9 @@ impl ResponseSink {
     pub fn is_closed(&self) -> bool {
         match self {
             ResponseSink::Oneshot(tx) => tx.is_closed(),
-            ResponseSink::Channel { tx, .. } => tx.is_closed(),
+            ResponseSink::Channel { slot, gen, tx, live } => {
+                tx.is_closed() || !live.is_live(*slot, *gen)
+            }
         }
     }
 }
@@ -180,6 +226,7 @@ pub struct PendingRequest {
     pub query: Option<Vec<u8>>,
     pub headers: Option<Vec<u8>>,
     pub body: Option<Vec<u8>>,
+    pub body_stream: Option<BodyStreamRx>,
     pub jwt_payload: Option<Vec<u8>>,
     pub peer_ip: Option<Vec<u8>>,
     pub resp_tx: ResponseSink,
@@ -293,6 +340,8 @@ impl DateCache {
 pub struct ServerConfig {
     pub max_body_bytes: usize,
     pub keep_alive_timeout_ms: u64,
+    pub header_timeout_ms: u64,
+    pub body_timeout_ms: u64,
     pub alt_svc_header: Option<Vec<u8>>,
 }
 
@@ -301,6 +350,8 @@ impl Default for ServerConfig {
         Self {
             max_body_bytes: 10 * 1024 * 1024, // 10 MB
             keep_alive_timeout_ms: 60_000,
+            header_timeout_ms: 15_000,
+            body_timeout_ms: 30_000,
             alt_svc_header: None,
         }
     }
@@ -393,10 +444,15 @@ pub async fn handle_http1_connection<S, D>(
     let mut pipe_reqs: Vec<PendingRequest> = Vec::new();
     let mut pipe_waiters: Vec<(oneshot::Receiver<HttpResponse>, bool, bool, MwReqMeta)> = Vec::new();
     let timeout = Duration::from_millis(config.keep_alive_timeout_ms);
+    let header_timeout = Duration::from_millis(config.header_timeout_ms);
+    let body_timeout = Duration::from_millis(config.body_timeout_ms);
     let has_native_mw = !middlewares.is_empty();
     let has_static = !middlewares.static_files.is_empty();
     let has_ws = ws_router.is_some() && ws_hub.is_some();
     let alt_svc = config.alt_svc_header.as_deref();
+    let mut req_header_deadline: Option<tokio::time::Instant> = None;
+    let mut req_body_deadline: Option<tokio::time::Instant> = None;
+    let mut continue_sent = false;
 
     macro_rules! flush_pipelined {
         () => {
@@ -454,6 +510,9 @@ pub async fn handle_http1_connection<S, D>(
     loop {
         // Read bytes if buffer doesn't contain a full request yet
         if read_buf.is_empty() {
+            req_header_deadline = None;
+            req_body_deadline = None;
+            continue_sent = false;
             if *shutdown.borrow() {
                 return;
             }
@@ -496,6 +555,7 @@ pub async fn handle_http1_connection<S, D>(
                 content_length,
                 is_chunked,
                 conn_close,
+                expect_continue,
                 in_ct,
                 mut mw_meta,
             ) = {
@@ -539,6 +599,7 @@ pub async fn handle_http1_connection<S, D>(
                         let mut cl: Option<usize> = None;
                         let mut chunked = false;
                         let mut close = ver == 0; // HTTP/1.0 closes by default
+                        let mut expect_100 = false;
                         let mut req_ct: u8 = IN_CT_NONE;
                         let mut meta = MwReqMeta::default();
 
@@ -607,6 +668,12 @@ pub async fn handle_http1_connection<S, D>(
                                         close = false;
                                     }
                                 }
+                            } else if h.name.eq_ignore_ascii_case("expect") {
+                                if let Ok(s) = std::str::from_utf8(h.value) {
+                                    if s.trim().eq_ignore_ascii_case("100-continue") {
+                                        expect_100 = true;
+                                    }
+                                }
                             } else {
                                 if has_native_mw {
                                     if want_cors && h.name.eq_ignore_ascii_case("origin") {
@@ -618,7 +685,12 @@ pub async fn handle_http1_connection<S, D>(
                                     } else if want_jwt && h.name.eq_ignore_ascii_case("authorization") {
                                         meta.auth_header = Some(h.value.to_vec());
                                     } else if want_jwt_cookie && h.name.eq_ignore_ascii_case("cookie") {
-                                        meta.cookie_header = Some(h.value.to_vec());
+                                        if let Some(ref mut existing) = meta.cookie_header {
+                                            existing.extend_from_slice(b"; ");
+                                            existing.extend_from_slice(h.value);
+                                        } else {
+                                            meta.cookie_header = Some(h.value.to_vec());
+                                        }
                                     } else if want_comp
                                         && h.name.eq_ignore_ascii_case("accept-encoding")
                                     {
@@ -666,14 +738,16 @@ pub async fn handle_http1_connection<S, D>(
 
                         let t_off = path.as_ptr() as usize - buf_base_ptr;
                         let t_len = path.len();
+                        req_header_deadline = None;
                         (
                             hdr_len,
-                            method_to_index(method),
+                            method_idx_opt_from_str(method),
                             t_off,
                             t_len,
                             cl,
                             chunked,
                             close,
+                            expect_100,
                             req_ct,
                             meta,
                         )
@@ -697,6 +771,9 @@ pub async fn handle_http1_connection<S, D>(
                             let _ = stream.write_all(&write_buf).await;
                             return;
                         }
+                        if req_header_deadline.is_none() {
+                            req_header_deadline = Some(tokio::time::Instant::now() + header_timeout);
+                        }
                         need_more_bytes = true;
                         break;
                     }
@@ -717,11 +794,88 @@ pub async fn handle_http1_connection<S, D>(
                 }
             };
 
+            // Streaming request body fast-path (opt-in per route via FLAG_STREAM_BODY).
+            // Checked before buffering the body so multi-hundred-MB uploads stream with bounded RAM!
+            if router.has_stream_body_routes {
+                if let Some(m_idx) = method_idx_opt {
+                    let t_slice = &read_buf[target_off..target_off + target_len];
+                    let rp_slice = match memchr::memchr(b'?', t_slice) {
+                        Some(pos) => &t_slice[..pos],
+                        None => t_slice,
+                    };
+                    let p_str = std::str::from_utf8(rp_slice).unwrap_or("/");
+                    if let Some(matched_stream) = router.lookup(m_idx, p_str) {
+                        if (matched_stream.entry.flags & FLAG_STREAM_BODY) != 0 {
+                            flush_pipelined!();
+                            if !write_buf.is_empty() {
+                                if stream.write_all(&write_buf).await.is_err() {
+                                    return;
+                                }
+                                write_buf.clear();
+                            }
+                            let keep_alive_ok = handle_http1_stream_body_request(
+                                &mut stream,
+                                &mut read_buf,
+                                &mut write_buf,
+                                header_len,
+                                m_idx,
+                                target_off,
+                                target_len,
+                                &hdr_spans[..hdr_count],
+                                content_length,
+                                is_chunked,
+                                conn_close,
+                                expect_continue && !continue_sent,
+                                in_ct,
+                                mw_meta,
+                                &peer_ip,
+                                matched_stream.entry.id,
+                                matched_stream.entry.flags,
+                                matched_stream.params,
+                                &middlewares,
+                                has_native_mw,
+                                &dispatcher,
+                                &date_cache,
+                                alt_svc,
+                                body_timeout,
+                            )
+                            .await;
+                            req_body_deadline = None;
+                            continue_sent = false;
+                            if !keep_alive_ok || conn_close {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // Check Content-Length limits and ensure full body is read
             let (total_consumed, decoded_body) = if is_chunked {
                 match decode_chunked(&read_buf[header_len..], config.max_body_bytes) {
-                    ChunkedState::Complete { consumed, body } => (header_len + consumed, Some(body)),
+                    ChunkedState::Complete { consumed, body } => {
+                        req_body_deadline = None;
+                        continue_sent = false;
+                        (header_len + consumed, Some(body))
+                    }
                     ChunkedState::Incomplete => {
+                        if expect_continue && !continue_sent {
+                            flush_pipelined!();
+                            if !write_buf.is_empty() {
+                                if stream.write_all(&write_buf).await.is_err() {
+                                    return;
+                                }
+                                write_buf.clear();
+                            }
+                            if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+                                return;
+                            }
+                            continue_sent = true;
+                        }
+                        if req_body_deadline.is_none() {
+                            req_body_deadline = Some(tokio::time::Instant::now() + body_timeout);
+                        }
                         need_more_bytes = true;
                         break;
                     }
@@ -770,11 +924,31 @@ pub async fn handle_http1_connection<S, D>(
                     return;
                 }
                 if read_buf.len() < header_len + cl {
+                    if expect_continue && !continue_sent {
+                        flush_pipelined!();
+                        if !write_buf.is_empty() {
+                            if stream.write_all(&write_buf).await.is_err() {
+                                return;
+                            }
+                            write_buf.clear();
+                        }
+                        if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+                            return;
+                        }
+                        continue_sent = true;
+                    }
+                    if req_body_deadline.is_none() {
+                        req_body_deadline = Some(tokio::time::Instant::now() + body_timeout);
+                    }
                     need_more_bytes = true;
                     break;
                 }
+                req_body_deadline = None;
+                continue_sent = false;
                 (header_len + cl, None)
             } else {
+                req_body_deadline = None;
+                continue_sent = false;
                 (header_len, None)
             };
 
@@ -999,10 +1173,16 @@ pub async fn handle_http1_connection<S, D>(
                                 std::str::from_utf8(&read_buf[n_off as usize..(n_off + n_len) as usize]),
                                 std::str::from_utf8(&read_buf[v_off as usize..(v_off + v_len) as usize]),
                             ) {
-                                hdrs_map.insert(
-                                    k.to_ascii_lowercase(),
-                                    serde_json::Value::String(v.to_string()),
-                                );
+                                let key = k.to_ascii_lowercase();
+                                let sep = if key == "cookie" { "; " } else { ", " };
+                                if let Some(serde_json::Value::String(existing)) =
+                                    hdrs_map.get_mut(&key)
+                                {
+                                    existing.push_str(sep);
+                                    existing.push_str(v);
+                                } else {
+                                    hdrs_map.insert(key, serde_json::Value::String(v.to_string()));
+                                }
                             }
                         }
                         let params_b64 = base64::Engine::encode(
@@ -1236,6 +1416,7 @@ pub async fn handle_http1_connection<S, D>(
                         query: owned_query,
                         headers: packed_headers,
                         body: body_bytes,
+                        body_stream: None,
                         jwt_payload,
                         peer_ip: owned_peer_ip,
                         resp_tx: ResponseSink::Oneshot(resp_tx),
@@ -1351,11 +1532,46 @@ pub async fn handle_http1_connection<S, D>(
         }
 
         if need_more_bytes {
+            let active_deadline = req_header_deadline.or(req_body_deadline);
+            let wait_dur = match active_deadline {
+                Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
+                None => timeout,
+            };
+            if active_deadline.is_some() && wait_dur.is_zero() {
+                write_response(
+                    &mut write_buf,
+                    &HttpResponse::simple_slice(408, CT_TEXT, b"Request Timeout"),
+                    &date_cache,
+                    false,
+                    true,
+                    None,
+                    None,
+                    alt_svc,
+                );
+                let _ = stream.write_all(&write_buf).await;
+                return;
+            }
             read_buf.reserve(4096);
             let n = tokio::select! {
-                res = tokio::time::timeout(timeout, stream.read_buf(&mut read_buf)) => {
+                res = tokio::time::timeout(wait_dur, stream.read_buf(&mut read_buf)) => {
                     match res {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                        Ok(Ok(0)) | Ok(Err(_)) => return,
+                        Err(_) => {
+                            if active_deadline.is_some() {
+                                write_response(
+                                    &mut write_buf,
+                                    &HttpResponse::simple_slice(408, CT_TEXT, b"Request Timeout"),
+                                    &date_cache,
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                    alt_svc,
+                                );
+                                let _ = stream.write_all(&write_buf).await;
+                            }
+                            return;
+                        }
                         Ok(Ok(n)) => n,
                     }
                 }
@@ -1368,6 +1584,422 @@ pub async fn handle_http1_connection<S, D>(
             }
         }
     }
+}
+
+#[inline]
+fn method_idx_opt_from_str(m: &str) -> Option<usize> {
+    method_to_index(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_http1_stream_body_request<S, D>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+    write_buf: &mut Vec<u8>,
+    header_len: usize,
+    method_idx: usize,
+    target_off: usize,
+    target_len: usize,
+    hdr_spans: &[(u32, u32, u32, u32)],
+    content_length: Option<usize>,
+    is_chunked: bool,
+    conn_close: bool,
+    send_continue: bool,
+    in_ct: u8,
+    mut mw_meta: MwReqMeta,
+    peer_ip: &str,
+    route_id: u32,
+    flags: u32,
+    params: PackedParams,
+    middlewares: &Arc<NativeMiddlewareStack>,
+    has_native_mw: bool,
+    dispatcher: &Arc<D>,
+    date_cache: &Arc<DateCache>,
+    alt_svc: Option<&[u8]>,
+    body_timeout: Duration,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: RequestDispatcher,
+{
+    let is_head = method_idx == METHOD_HEAD;
+    let target_slice = &read_buf[target_off..target_off + target_len];
+    let (raw_path_slice, raw_query_slice) = match memchr::memchr(b'?', target_slice) {
+        Some(pos) => (&target_slice[..pos], Some(&target_slice[pos + 1..])),
+        None => (target_slice, None),
+    };
+    let path_str = std::str::from_utf8(raw_path_slice).unwrap_or("/");
+
+    let mut jwt_payload: Option<Vec<u8>> = None;
+    if has_native_mw {
+        if let Some(ref rl) = middlewares.rate_limiter {
+            let key = mw_meta.rate_key_header.as_deref().unwrap_or(peer_ip);
+            let dec = rl.check(key);
+            let allowed = dec.allowed;
+            mw_meta.rate_decision = Some(dec);
+            if !allowed {
+                write_response(
+                    write_buf,
+                    &HttpResponse::simple_slice(429, CT_JSON, b"{\"error\":\"Too Many Requests\"}"),
+                    date_cache,
+                    is_head,
+                    true,
+                    Some(middlewares),
+                    Some(&mw_meta),
+                    alt_svc,
+                );
+                let _ = stream.write_all(write_buf).await;
+                write_buf.clear();
+                return false;
+            }
+        }
+        if let Some(ref jwt_mw) = middlewares.jwt_auth {
+            if !jwt_mw.is_excluded(path_str) {
+                match jwt_mw.authenticate(
+                    mw_meta.auth_header.as_deref(),
+                    mw_meta.cookie_header.as_deref(),
+                ) {
+                    Ok(payload) => jwt_payload = payload,
+                    Err(reason) => {
+                        let err_body = format!("{{\"error\":\"{reason}\"}}").into_bytes();
+                        write_response(
+                            write_buf,
+                            &HttpResponse::simple(401, CT_JSON, err_body),
+                            date_cache,
+                            is_head,
+                            true,
+                            Some(middlewares),
+                            Some(&mw_meta),
+                            alt_svc,
+                        );
+                        let _ = stream.write_all(write_buf).await;
+                        write_buf.clear();
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    let owned_path = if (flags & FLAG_NEEDS_PATH) != 0 {
+        Some(raw_path_slice.to_vec())
+    } else {
+        None
+    };
+    let owned_query = if (flags & FLAG_NEEDS_QUERY) != 0 {
+        raw_query_slice.map(|q| q.to_vec())
+    } else {
+        None
+    };
+    let packed_headers = if (flags & FLAG_NEEDS_HEADERS) != 0 && !hdr_spans.is_empty() {
+        let mut hdrs_buf = Vec::with_capacity(256);
+        for &(n_off, n_len, v_off, v_len) in hdr_spans {
+            let name_slice = &read_buf[n_off as usize..(n_off + n_len) as usize];
+            let val_slice = &read_buf[v_off as usize..(v_off + v_len) as usize];
+            for &b in name_slice {
+                hdrs_buf.push(b.to_ascii_lowercase());
+            }
+            hdrs_buf.push(0);
+            hdrs_buf.extend_from_slice(val_slice);
+            hdrs_buf.push(0);
+        }
+        Some(hdrs_buf)
+    } else {
+        None
+    };
+    let owned_peer_ip = if (flags & FLAG_NEEDS_IP) != 0 {
+        Some(peer_ip.as_bytes().to_vec())
+    } else {
+        None
+    };
+
+    // Consume headers; remaining bytes in read_buf belong to the body stream
+    read_buf.advance(header_len);
+
+    if send_continue {
+        if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+            return false;
+        }
+    }
+
+    let (body_tx, body_rx) = mpsc::channel::<Result<Vec<u8>, String>>(16);
+    let (resp_tx, mut resp_rx) = oneshot::channel();
+    dispatcher.enqueue(PendingRequest {
+        route_id,
+        method_code: method_idx as u8,
+        in_ct,
+        body_validated: false,
+        path: owned_path,
+        params,
+        query: owned_query,
+        headers: packed_headers,
+        body: None,
+        body_stream: Some(body_rx),
+        jwt_payload,
+        peer_ip: owned_peer_ip,
+        resp_tx: ResponseSink::Oneshot(resp_tx),
+    });
+
+    let deadline = tokio::time::Instant::now() + body_timeout;
+    let mut body_tx_opt = Some(body_tx);
+    let mut early_response: Option<HttpResponse> = None;
+    let mut body_fully_consumed = false;
+    let mut timed_out = false;
+
+    if is_chunked {
+        enum ChunkPhase {
+            SizeLine,
+            Data(usize),
+            DataCrlf,
+            Trailers,
+            Done,
+        }
+        let mut phase = ChunkPhase::SizeLine;
+        'chunk_loop: loop {
+            match phase {
+                ChunkPhase::SizeLine => {
+                    if let Some(crlf) = find_crlf(read_buf) {
+                        let size_res = std::str::from_utf8(&read_buf[..crlf])
+                            .ok()
+                            .and_then(|s| usize::from_str_radix(s.split(';').next().unwrap_or("").trim(), 16).ok());
+                        read_buf.advance(crlf + 2);
+                        match size_res {
+                            Some(0) => phase = ChunkPhase::Trailers,
+                            Some(n) => phase = ChunkPhase::Data(n),
+                            None => {
+                                if let Some(tx) = body_tx_opt.take() {
+                                    let _ = tx.try_send(Err("Invalid chunked encoding".to_string()));
+                                }
+                                break 'chunk_loop;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                ChunkPhase::Data(mut rem) => {
+                    if !read_buf.is_empty() {
+                        let take = rem.min(read_buf.len()).min(65536);
+                        let chunk = read_buf.split_to(take).to_vec();
+                        rem -= take;
+                        phase = if rem == 0 { ChunkPhase::DataCrlf } else { ChunkPhase::Data(rem) };
+                        if let Some(ref tx) = body_tx_opt {
+                            tokio::select! {
+                                biased;
+                                res = &mut resp_rx => {
+                                    early_response = Some(res.unwrap_or_else(|_| HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}")));
+                                    body_tx_opt = None;
+                                    break 'chunk_loop;
+                                }
+                                send_res = tx.send(Ok(chunk)) => {
+                                    if send_res.is_err() {
+                                        body_tx_opt = None;
+                                        break 'chunk_loop;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                ChunkPhase::DataCrlf => {
+                    if read_buf.len() >= 2 {
+                        if &read_buf[..2] != b"\r\n" {
+                            if let Some(tx) = body_tx_opt.take() {
+                                let _ = tx.try_send(Err("Invalid chunked encoding".to_string()));
+                            }
+                            break 'chunk_loop;
+                        }
+                        read_buf.advance(2);
+                        phase = ChunkPhase::SizeLine;
+                        continue;
+                    }
+                }
+                ChunkPhase::Trailers => {
+                    if read_buf.len() >= 2 && &read_buf[..2] == b"\r\n" {
+                        read_buf.advance(2);
+                        phase = ChunkPhase::Done;
+                        continue;
+                    }
+                    if let Some(end) = find_double_crlf(read_buf) {
+                        read_buf.advance(end + 4);
+                        phase = ChunkPhase::Done;
+                        continue;
+                    }
+                }
+                ChunkPhase::Done => {
+                    body_fully_consumed = true;
+                    body_tx_opt = None;
+                    break 'chunk_loop;
+                }
+            }
+
+            let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if wait.is_zero() {
+                timed_out = true;
+                if let Some(tx) = body_tx_opt.take() {
+                    let _ = tx.try_send(Err("Request body timeout".to_string()));
+                }
+                break 'chunk_loop;
+            }
+            read_buf.reserve(8192);
+            tokio::select! {
+                biased;
+                res = &mut resp_rx => {
+                    early_response = Some(res.unwrap_or_else(|_| HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}")));
+                    body_tx_opt = None;
+                    break 'chunk_loop;
+                }
+                read_res = tokio::time::timeout(wait, stream.read_buf(read_buf)) => {
+                    match read_res {
+                        Ok(Ok(0)) | Ok(Err(_)) => {
+                            if let Some(tx) = body_tx_opt.take() {
+                                let _ = tx.try_send(Err("Unexpected EOF while reading body".to_string()));
+                            }
+                            return false;
+                        }
+                        Err(_) => {
+                            timed_out = true;
+                            if let Some(tx) = body_tx_opt.take() {
+                                let _ = tx.try_send(Err("Request body timeout".to_string()));
+                            }
+                            break 'chunk_loop;
+                        }
+                        Ok(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    } else if let Some(mut remaining) = content_length {
+        while remaining > 0 {
+            if !read_buf.is_empty() {
+                let take = remaining.min(read_buf.len()).min(65536);
+                let chunk = read_buf.split_to(take).to_vec();
+                remaining -= take;
+                if let Some(ref tx) = body_tx_opt {
+                    tokio::select! {
+                        biased;
+                        res = &mut resp_rx => {
+                            early_response = Some(res.unwrap_or_else(|_| HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}")));
+                            let _ = body_tx_opt.take();
+                            break;
+                        }
+                        send_res = tx.send(Ok(chunk)) => {
+                            if send_res.is_err() {
+                                let _ = body_tx_opt.take();
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if wait.is_zero() {
+                timed_out = true;
+                if let Some(tx) = body_tx_opt.take() {
+                    let _ = tx.try_send(Err("Request body timeout".to_string()));
+                }
+                break;
+            }
+            read_buf.reserve(16384);
+            tokio::select! {
+                biased;
+                res = &mut resp_rx => {
+                    early_response = Some(res.unwrap_or_else(|_| HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}")));
+                    let _ = body_tx_opt.take();
+                    break;
+                }
+                read_res = tokio::time::timeout(wait, stream.read_buf(read_buf)) => {
+                    match read_res {
+                        Ok(Ok(0)) | Ok(Err(_)) => {
+                            if let Some(tx) = body_tx_opt.take() {
+                                let _ = tx.try_send(Err("Unexpected EOF while reading body".to_string()));
+                            }
+                            return false;
+                        }
+                        Err(_) => {
+                            timed_out = true;
+                            if let Some(tx) = body_tx_opt.take() {
+                                let _ = tx.try_send(Err("Request body timeout".to_string()));
+                            }
+                            break;
+                        }
+                        Ok(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+        if remaining == 0 {
+            body_fully_consumed = true;
+        }
+        let _ = body_tx_opt.take();
+    } else {
+        body_fully_consumed = true;
+        let _ = body_tx_opt.take();
+    }
+
+    drop(body_tx_opt);
+
+    if timed_out && early_response.is_none() {
+        write_response(
+            write_buf,
+            &HttpResponse::simple_slice(408, CT_TEXT, b"Request Timeout"),
+            date_cache,
+            false,
+            true,
+            None,
+            None,
+            alt_svc,
+        );
+        let _ = stream.write_all(write_buf).await;
+        write_buf.clear();
+        return false;
+    }
+
+    let mut response = match early_response {
+        Some(r) => r,
+        None => match resp_rx.await {
+            Ok(r) => r,
+            Err(_) => HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}"),
+        },
+    };
+
+    let force_close = conn_close || !body_fully_consumed;
+    if let Some(stream_rx) = response.stream_rx.take() {
+        if write_stream_response(
+            stream,
+            &response,
+            stream_rx,
+            date_cache,
+            is_head,
+            force_close,
+            if has_native_mw { Some(middlewares) } else { None },
+            if has_native_mw { Some(&mw_meta) } else { None },
+            alt_svc,
+        )
+        .await
+        .is_err()
+        {
+            return false;
+        }
+    } else {
+        write_response(
+            write_buf,
+            &response,
+            date_cache,
+            is_head,
+            force_close,
+            if has_native_mw { Some(middlewares) } else { None },
+            if has_native_mw { Some(&mw_meta) } else { None },
+            alt_svc,
+        );
+        if stream.write_all(write_buf).await.is_err() {
+            return false;
+        }
+        write_buf.clear();
+    }
+
+    !force_close
 }
 
 enum ChunkedState {
@@ -1680,6 +2312,7 @@ fn status_line(status: u16) -> Option<&'static [u8]> {
         403 => b"HTTP/1.1 403 Forbidden\r\n",
         404 => b"HTTP/1.1 404 Not Found\r\n",
         405 => b"HTTP/1.1 405 Method Not Allowed\r\n",
+        408 => b"HTTP/1.1 408 Request Timeout\r\n",
         409 => b"HTTP/1.1 409 Conflict\r\n",
         413 => b"HTTP/1.1 413 Payload Too Large\r\n",
         415 => b"HTTP/1.1 415 Unsupported Media Type\r\n",

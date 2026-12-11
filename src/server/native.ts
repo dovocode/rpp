@@ -13,6 +13,7 @@ export const FLAG_NEEDS_HEADERS = 1 << 2;
 export const FLAG_NEEDS_BODY = 1 << 3;
 export const FLAG_NEEDS_PATH = 1 << 4;
 export const FLAG_NEEDS_IP = 1 << 5;
+export const FLAG_STREAM_BODY = 1 << 6;
 
 export const WS_EVENT_OPEN = 0;
 export const WS_EVENT_TEXT = 1;
@@ -21,6 +22,7 @@ export const WS_EVENT_CLOSE = 3;
 
 export const REQ_FLAG_BODY_VALIDATED = 1 << 0;
 export const REQ_FLAG_BODY_OVERFLOW = 1 << 1;
+export const REQ_FLAG_BODY_STREAM = 1 << 2;
 
 export const CT_TEXT = 0;
 export const CT_JSON = 1;
@@ -139,6 +141,8 @@ export interface NativeServerInstance {
     excludeWsId?: number | null,
   ): number;
   takeOverflowBody(reqId: number): Buffer | null;
+  readBodyChunk(reqId: number): Promise<Buffer | null>;
+  cancelBodyStream(reqId: number): void;
   close(): void;
 }
 
@@ -146,6 +150,8 @@ export interface NativeBinding {
   NativeServer: new (
     maxBodyBytes?: number | null,
     keepAliveTimeoutMs?: number | null,
+    headerTimeoutMs?: number | null,
+    bodyTimeoutMs?: number | null,
   ) => NativeServerInstance;
   NativeJwt: {
     new (
@@ -190,14 +196,93 @@ export interface NativeBinding {
     headersJson?: string | null,
     body?: Buffer | null,
     caPem?: string | null,
+    timeoutMs?: number | null,
   ): Promise<NativeH3Response>;
+}
+
+export type LinuxLibc = 'gnu' | 'musl';
+
+export interface LibcDetectEnv {
+  readonly env?: Record<string, string | undefined>;
+  readonly getReport?: () => { header?: { glibcVersionRuntime?: string } } | undefined;
+  readonly fileExists?: (path: string) => boolean;
+  readonly arch?: string;
+}
+
+/**
+ * Detects whether the current Linux runtime uses `musl` (e.g. Alpine Docker) or `gnu` (glibc).
+ * Works across Node.js, Bun, and Deno, and honors `RPP_LIBC=musl|gnu` override.
+ */
+export function detectLinuxLibc(overrides: LibcDetectEnv = {}): LinuxLibc {
+  const env = overrides.env ?? process.env;
+  const forced = env['RPP_LIBC']?.toLowerCase();
+  if (forced === 'musl' || forced === 'gnu') {
+    return forced;
+  }
+
+  const fileExists = overrides.fileExists ?? existsSync;
+  const arch = overrides.arch ?? process.arch;
+
+  // 1. Node.js process.report exposes `glibcVersionRuntime` reliably on glibc builds.
+  const getReport =
+    'getReport' in overrides
+      ? overrides.getReport
+      : typeof process.report?.getReport === 'function'
+        ? () => process.report.getReport() as { header?: { glibcVersionRuntime?: string } }
+        : undefined;
+
+  if (getReport) {
+    try {
+      const report = getReport();
+      if (report?.header && typeof report.header === 'object') {
+        if (typeof report.header.glibcVersionRuntime === 'string' && report.header.glibcVersionRuntime.length > 0) {
+          return 'gnu';
+        }
+        // Only treat missing glibcVersionRuntime as musl if musl loader or /etc/alpine-release exists
+        // (avoids false positives on runtimes that omit the header field).
+        if (
+          fileExists('/etc/alpine-release') ||
+          fileExists(`/lib/ld-musl-${arch === 'arm64' ? 'aarch64' : 'x86_64'}.so.1`)
+        ) {
+          return 'musl';
+        }
+      }
+    } catch {
+      // Fall through to filesystem probes
+    }
+  }
+
+  // 2. Filesystem markers for Bun / Deno / containers
+  const muslLoader =
+    arch === 'arm64'
+      ? '/lib/ld-musl-aarch64.so.1'
+      : arch === 'x64'
+        ? '/lib/ld-musl-x86_64.so.1'
+        : `/lib/ld-musl-${arch}.so.1`;
+
+  const hasMusl = fileExists(muslLoader) || fileExists('/etc/alpine-release');
+  if (!hasMusl) return 'gnu';
+
+  const hasGlibc =
+    fileExists('/lib64/ld-linux-x86-64.so.2') ||
+    fileExists('/lib/x86_64-linux-gnu/libc.so.6') ||
+    fileExists('/lib/aarch64-linux-gnu/libc.so.6') ||
+    fileExists('/lib/ld-linux-aarch64.so.1');
+
+  return hasGlibc && !fileExists('/etc/alpine-release') ? 'gnu' : 'musl';
 }
 
 let cachedBinding: NativeBinding | undefined;
 
-function getNativeBinaryName(): string {
-  const { platform, arch } = process;
-  if (platform === 'linux') return `rpp_native.linux-${arch}-gnu.node`;
+export function getNativeBinaryName(
+  platform: string = process.platform,
+  arch: string = process.arch,
+  libc?: LinuxLibc,
+): string {
+  if (platform === 'linux') {
+    const resolvedLibc = libc ?? detectLinuxLibc({ arch });
+    return `rpp_native.linux-${arch}-${resolvedLibc}.node`;
+  }
   if (platform === 'darwin') return `rpp_native.darwin-${arch}.node`;
   if (platform === 'win32') return `rpp_native.win32-${arch}-msvc.node`;
   return `rpp_native.${platform}-${arch}.node`;

@@ -29,6 +29,29 @@ export interface SecurityHeadersOptions {
   readonly extra?: Record<string, string>;
 }
 
+export interface RateLimitStoreResult {
+  /** Current request count within the active window (1-based after incrementing). */
+  readonly count: number;
+  /** Window reset timestamp in Unix milliseconds (`Date.now() + ttlMs`). */
+  readonly resetAt: number;
+}
+
+export interface RateLimitStore {
+  increment(
+    key: string,
+    windowMs: number,
+  ): RateLimitStoreResult | Promise<RateLimitStoreResult>;
+  reset?(key: string): void | Promise<void>;
+}
+
+export interface RedisLikeClient {
+  eval?(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
+  incr?(key: string): Promise<number>;
+  pexpire?(key: string, ms: number): Promise<unknown>;
+  pttl?(key: string): Promise<number>;
+  del?(key: string): Promise<unknown>;
+}
+
 export interface RateLimitOptions {
   /** Max requests allowed per key within `windowMs`. */
   readonly max: number;
@@ -38,6 +61,17 @@ export interface RateLimitOptions {
   readonly keyHeader?: string;
   /** Include `x-ratelimit-*` headers in responses. Defaults to true. */
   readonly headers?: boolean;
+  /**
+   * Optional external distributed store (e.g. `createRedisRateLimitStore(redis)`).
+   * When omitted, uses the built-in zero-JS-wakeup 64-shard Rust rate limiter.
+   */
+  readonly store?: RateLimitStore;
+  /** Custom rate-limit key extractor (runs in JS middleware mode). */
+  readonly keyGenerator?: (
+    c: Context<any, any, any, any, any, any>,
+  ) => string | Promise<string>;
+  /** Custom error message returned on `429`. Defaults to `'Too Many Requests'`. */
+  readonly message?: string;
 }
 
 export type CompressionEncoding = 'br' | 'zstd' | 'gzip' | 'deflate';
@@ -152,12 +186,21 @@ export interface OpenApiServer {
   readonly description?: string;
 }
 
+export interface OpenApiResponseSpec {
+  readonly description?: string;
+  readonly schema?: StandardSchemaV1;
+  readonly contentType?: string;
+  readonly headers?: Record<string, Record<string, unknown>>;
+}
+
 export interface OpenApiOptions {
   readonly title?: string;
   readonly version?: string;
   readonly description?: string;
   readonly servers?: readonly OpenApiServer[];
   readonly securitySchemes?: Record<string, Record<string, unknown>>;
+  /** Top-level default OpenAPI security requirements applied across operations unless overridden. */
+  readonly security?: ReadonlyArray<Record<string, readonly string[]>>;
 }
 
 export interface DocsOptions extends OpenApiOptions {
@@ -399,6 +442,11 @@ export interface RouteSchemas<
   readonly nativeValidation?: boolean;
   /** Keep raw body string/Buffer instead of auto-parsing JSON (used by adapters). */
   readonly rawBody?: boolean;
+  /**
+   * Stream the request body incrementally via `c.bodyStream()` instead of buffering up to `maxBodyBytes`.
+   * Automatically enabled when a route handler references `bodyStream`.
+   */
+  readonly streamBody?: boolean;
   /** Override Rust request-extraction flags bitmask (used by adapters). */
   readonly flags?: number;
   /** OpenAPI 3.1 operation summary. */
@@ -411,6 +459,10 @@ export interface RouteSchemas<
   readonly operationId?: string;
   /** Mark this operation as deprecated in OpenAPI 3.1 output. */
   readonly deprecated?: boolean;
+  /** OpenAPI 3.1 multi-status response schemas (e.g. `{ 200: UserSchema, 404: ErrorSchema }`). */
+  readonly responses?: Record<number | string, StandardSchemaV1 | OpenApiResponseSpec>;
+  /** OpenAPI 3.1 per-operation security requirements (e.g. `[{ bearerAuth: [] }]` or `[]` for public). */
+  readonly security?: ReadonlyArray<Record<string, readonly string[]>>;
 }
 
 export class HttpError extends Error {
@@ -497,6 +549,11 @@ export interface Context<
 
   /** Case-insensitive lookup for an incoming request header. */
   reqHeader(name: string): string | undefined;
+  /**
+   * Returns a Web `ReadableStream<Uint8Array>` for streaming large request uploads chunk-by-chunk
+   * across HTTP/1.1, HTTP/2, HTTP/3, and `app.request()` without buffering the entire payload in RAM.
+   */
+  bodyStream(): ReadableStream<Uint8Array>;
   /** Get a request cookie value; pass `secret` to verify an HMAC-SHA256 signed cookie. */
   cookie(name: string, secret?: string): string | undefined;
   /** Append a `Set-Cookie` response header (supports `secret` for HMAC signing). */
@@ -594,10 +651,14 @@ export interface TlsOptions {
 export type HttpProtocol = 'http/1.1' | 'h2' | 'h2c' | 'h3';
 
 export interface ServerOptions {
-  /** Max allowed HTTP request body size in bytes. Defaults to 10 MB. */
+  /** Max allowed buffered HTTP request body size in bytes. Defaults to 10 MB. */
   maxBodyBytes?: number;
   /** Keep-alive idle timeout in milliseconds. Defaults to 60000. */
   keepAliveTimeoutMs?: number;
+  /** Max total milliseconds allowed to receive HTTP/1.1 request headers (Slowloris protection). Defaults to 15000. */
+  headerTimeoutMs?: number;
+  /** Max total milliseconds allowed to receive an HTTP/1.1 request body (Slowloris protection). Defaults to 30000. */
+  bodyTimeoutMs?: number;
   /** Number of Rust Tokio I/O worker threads. Defaults to `min(cpuCount, 8)`. */
   workerThreads?: number;
   /** Enable SO_REUSEPORT on Unix so multiple threads/processes can share a port. Defaults to false. */
@@ -676,6 +737,8 @@ export interface Http3RequestOptions {
   readonly body?: string | Uint8Array;
   /** PEM CA certificate to trust (e.g. `server.certPem` for self-signed dev servers). */
   readonly ca?: string | Uint8Array;
+  /** Optional request timeout in milliseconds (cancels the QUIC stream with `H3_REQUEST_CANCELLED`). */
+  readonly timeoutMs?: number;
 }
 
 export interface Http3Response {

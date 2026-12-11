@@ -16,6 +16,7 @@ pub const FLAG_NEEDS_HEADERS: u32 = 1 << 2;
 pub const FLAG_NEEDS_BODY: u32 = 1 << 3;
 pub const FLAG_NEEDS_PATH: u32 = 1 << 4;
 pub const FLAG_NEEDS_IP: u32 = 1 << 5;
+pub const FLAG_STREAM_BODY: u32 = 1 << 6;
 
 pub const NOT_FOUND_ROUTE_ID: u32 = u32::MAX;
 pub const OPTIONAL_ABSENT_LEN: u32 = u32::MAX;
@@ -217,6 +218,7 @@ pub struct AppRouter {
     pub routes: Vec<RouteEntry>,
     pub has_custom_not_found: bool,
     pub has_global_middleware: bool,
+    pub has_stream_body_routes: bool,
 }
 
 pub struct MatchResult<'a> {
@@ -645,6 +647,7 @@ impl AppRouter {
             routes: Vec::new(),
             has_custom_not_found: false,
             has_global_middleware: false,
+            has_stream_body_routes: false,
         }
     }
 
@@ -708,6 +711,9 @@ impl AppRouter {
         };
 
         let entry_idx = self.routes.len();
+        if (flags & FLAG_STREAM_BODY) != 0 {
+            self.has_stream_body_routes = true;
+        }
         self.routes.push(RouteEntry {
             id: route_id,
             flags,

@@ -10,6 +10,10 @@ import {
   type LogEntry,
   type LoggerOptions,
   type Middleware,
+  type RateLimitOptions,
+  type RateLimitStore,
+  type RateLimitStoreResult,
+  type RedisLikeClient,
   type TimeoutOptions,
   type TypedResponse,
 } from './types.js';
@@ -319,5 +323,145 @@ export function createTimeoutMiddleware(
         clearTimeout(timer);
       }
     }
+  };
+}
+
+const REDIS_FIXED_WINDOW_LUA = `
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  return {current, tonumber(ARGV[1])}
+end
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  pttl = tonumber(ARGV[1])
+end
+return {current, pttl}
+`;
+
+export interface RedisRateLimitStoreOptions {
+  /** Key prefix in Redis. Defaults to `'rpp:rl:'`. */
+  readonly prefix?: string;
+}
+
+/**
+ * Creates a distributed `RateLimitStore` backed by any Redis-compatible client
+ * (`ioredis`, `node-redis`, Upstash, or custom adapter implementing `eval` or `incr`+`pexpire`/`pttl`).
+ * Uses an atomic Lua script when `client.eval` is present.
+ */
+export function createRedisRateLimitStore(
+  client: RedisLikeClient,
+  options: RedisRateLimitStoreOptions = {},
+): RateLimitStore {
+  const prefix = options.prefix ?? 'rpp:rl:';
+
+  return {
+    async increment(key: string, windowMs: number): Promise<RateLimitStoreResult> {
+      const fullKey = `${prefix}${key}`;
+      const now = Date.now();
+
+      if (typeof client.eval === 'function') {
+        const res = (await client.eval(REDIS_FIXED_WINDOW_LUA, 1, fullKey, windowMs)) as
+          | [number | string, number | string]
+          | undefined;
+        const count = Number(res?.[0] ?? 1);
+        const ttlMs = Math.max(0, Number(res?.[1] ?? windowMs));
+        return { count, resetAt: now + ttlMs };
+      }
+
+      if (typeof client.incr !== 'function') {
+        throw new Error(
+          'createRedisRateLimitStore: client must implement either `eval()` or `incr()`',
+        );
+      }
+
+      const count = Number(await client.incr(fullKey));
+      let ttlMs = windowMs;
+      if (count === 1) {
+        if (typeof client.pexpire === 'function') {
+          await client.pexpire(fullKey, windowMs);
+        }
+      } else if (typeof client.pttl === 'function') {
+        const pttl = Number(await client.pttl(fullKey));
+        if (pttl < 0) {
+          if (typeof client.pexpire === 'function') {
+            await client.pexpire(fullKey, windowMs);
+          }
+          ttlMs = windowMs;
+        } else {
+          ttlMs = pttl;
+        }
+      }
+      return { count, resetAt: now + ttlMs };
+    },
+
+    async reset(key: string): Promise<void> {
+      if (typeof client.del === 'function') {
+        await client.del(`${prefix}${key}`);
+      }
+    },
+  };
+}
+
+/**
+ * Creates a distributed / custom-key rate-limiting middleware backed by a `RateLimitStore`
+ * (or an in-memory Map fallback when only `keyGenerator` is provided).
+ */
+export function createRateLimitMiddleware(options: RateLimitOptions): Middleware<any> {
+  const max = Math.max(1, options.max);
+  const windowMs = Math.max(1, options.windowMs);
+  const keyHeader = options.keyHeader?.toLowerCase();
+  const includeHeaders = options.headers !== false;
+  const message = options.message ?? 'Too Many Requests';
+  const keyGenerator = options.keyGenerator;
+
+  let store: RateLimitStore;
+  if (options.store) {
+    store = options.store;
+  } else {
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    store = {
+      increment(key: string, winMs: number): RateLimitStoreResult {
+        const now = Date.now();
+        const existing = buckets.get(key);
+        if (!existing || now >= existing.resetAt) {
+          const entry = { count: 1, resetAt: now + winMs };
+          buckets.set(key, entry);
+          return entry;
+        }
+        existing.count += 1;
+        return existing;
+      },
+      reset(key: string): void {
+        buckets.delete(key);
+      },
+    };
+  }
+
+  return async (c, next) => {
+    const key = keyGenerator
+      ? await keyGenerator(c)
+      : (keyHeader ? c.reqHeader(keyHeader)?.trim() : undefined) || c.ip || '127.0.0.1';
+
+    const { count, resetAt } = await store.increment(key, windowMs);
+    const remaining = Math.max(0, max - count);
+    const resetSec = Math.ceil(resetAt / 1000);
+
+    if (includeHeaders) {
+      c.header('x-ratelimit-limit', String(max));
+      c.header('x-ratelimit-remaining', String(remaining));
+      c.header('x-ratelimit-reset', String(resetSec));
+    }
+
+    if (count > max) {
+      if (includeHeaders) {
+        const retryAfterSec = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000));
+        c.header('retry-after', String(retryAfterSec));
+      }
+      return c.json({ error: message }, 429);
+    }
+
+    return next();
   };
 }

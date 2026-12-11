@@ -1,14 +1,32 @@
 import type { SchemaDef, SchemaLike } from './types.js';
 
-export function isOptionalSchemaDef(def: SchemaDef): boolean {
-  return (
-    def.kind === 'optional' ||
-    def.kind === 'default' ||
-    ((def.kind === 'transform' || def.kind === 'refine') && isOptionalSchemaDef(def.inner._def))
-  );
+export function isOptionalSchemaDef(
+  def: SchemaDef,
+  visited: Set<() => SchemaLike> = new Set(),
+): boolean {
+  if (def.kind === 'optional' || def.kind === 'default') return true;
+  if (def.kind === 'transform' || def.kind === 'refine') {
+    return isOptionalSchemaDef(def.inner._def, visited);
+  }
+  if (def.kind === 'pipe') {
+    return isOptionalSchemaDef(def.from._def, visited);
+  }
+  if (def.kind === 'lazy') {
+    if (visited.has(def.getter)) return false;
+    visited.add(def.getter);
+    try {
+      return isOptionalSchemaDef(def.getter()._def, visited);
+    } finally {
+      visited.delete(def.getter);
+    }
+  }
+  return false;
 }
 
-export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
+export function defToJsonSchema(
+  def: SchemaDef,
+  visited: Set<() => SchemaLike> = new Set(),
+): Record<string, unknown> {
   switch (def.kind) {
     case 'string': {
       const out: Record<string, unknown> = { type: 'string' };
@@ -77,7 +95,7 @@ export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
       const properties: Record<string, unknown> = {};
       const required: string[] = [];
       for (const [key, fieldSchema] of Object.entries(def.shape)) {
-        properties[key] = schemaLikeToJsonSchema(fieldSchema);
+        properties[key] = schemaLikeToJsonSchema(fieldSchema, visited);
         if (!isOptionalSchemaDef(fieldSchema._def)) {
           required.push(key);
         }
@@ -94,7 +112,7 @@ export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
     case 'array': {
       const out: Record<string, unknown> = {
         type: 'array',
-        items: schemaLikeToJsonSchema(def.item),
+        items: schemaLikeToJsonSchema(def.item, visited),
       };
       for (const chk of def.checks) {
         if (chk.kind === 'min') out.minItems = chk.value;
@@ -110,7 +128,7 @@ export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
     case 'tuple':
       return {
         type: 'array',
-        prefixItems: def.items.map((it) => schemaLikeToJsonSchema(it)),
+        prefixItems: def.items.map((it) => schemaLikeToJsonSchema(it, visited)),
         minItems: def.items.length,
         maxItems: def.items.length,
       };
@@ -118,30 +136,33 @@ export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
     case 'record':
       return {
         type: 'object',
-        additionalProperties: schemaLikeToJsonSchema(def.value),
+        additionalProperties: schemaLikeToJsonSchema(def.value, visited),
       };
 
     case 'union':
       return {
-        anyOf: def.options.map((opt) => schemaLikeToJsonSchema(opt)),
+        anyOf: def.options.map((opt) => schemaLikeToJsonSchema(opt, visited)),
       };
 
     case 'discriminatedUnion':
       return {
-        oneOf: def.options.map((opt) => schemaLikeToJsonSchema(opt)),
+        oneOf: def.options.map((opt) => schemaLikeToJsonSchema(opt, visited)),
         discriminator: { propertyName: def.discriminator },
       };
 
     case 'intersection':
       return {
-        allOf: [schemaLikeToJsonSchema(def.left), schemaLikeToJsonSchema(def.right)],
+        allOf: [
+          schemaLikeToJsonSchema(def.left, visited),
+          schemaLikeToJsonSchema(def.right, visited),
+        ],
       };
 
     case 'optional':
-      return schemaLikeToJsonSchema(def.inner);
+      return schemaLikeToJsonSchema(def.inner, visited);
 
     case 'nullable': {
-      const inner = schemaLikeToJsonSchema(def.inner);
+      const inner = schemaLikeToJsonSchema(def.inner, visited);
       if (typeof inner.type === 'string') {
         return { ...inner, type: [inner.type, 'null'] };
       }
@@ -149,7 +170,7 @@ export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
     }
 
     case 'default': {
-      const inner = schemaLikeToJsonSchema(def.inner);
+      const inner = schemaLikeToJsonSchema(def.inner, visited);
       if (typeof def.defaultValue !== 'function') {
         return { ...inner, default: def.defaultValue };
       }
@@ -158,10 +179,28 @@ export function defToJsonSchema(def: SchemaDef): Record<string, unknown> {
 
     case 'transform':
     case 'refine':
-      return schemaLikeToJsonSchema(def.inner);
+      return schemaLikeToJsonSchema(def.inner, visited);
+
+    case 'pipe':
+      return schemaLikeToJsonSchema(def.from, visited);
+
+    case 'lazy': {
+      if (visited.has(def.getter)) {
+        return {};
+      }
+      visited.add(def.getter);
+      try {
+        return schemaLikeToJsonSchema(def.getter(), visited);
+      } finally {
+        visited.delete(def.getter);
+      }
+    }
   }
 }
 
-export function schemaLikeToJsonSchema(schema: SchemaLike): Record<string, unknown> {
-  return defToJsonSchema(schema._def);
+export function schemaLikeToJsonSchema(
+  schema: SchemaLike,
+  visited: Set<() => SchemaLike> = new Set(),
+): Record<string, unknown> {
+  return defToJsonSchema(schema._def, visited);
 }

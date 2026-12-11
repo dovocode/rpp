@@ -154,7 +154,10 @@ function isPurePassthrough(def: SchemaDef): boolean {
       return isPurePassthrough(def.inner._def);
     case 'default':
     case 'transform':
+    case 'lazy':
       return false;
+    case 'pipe':
+      return isPurePassthrough(def.from._def) && isPurePassthrough(def.to._def);
     case 'refine':
       return isPurePassthrough(def.inner._def);
   }
@@ -656,6 +659,30 @@ function emitFastExpr(
       );
       return;
     }
+    case 'pipe': {
+      const midVar = cb.nextVar('pm');
+      emitFastExpr(cb, def.from._def, inExpr, midVar, failStmt, lines, false);
+      emitFastExpr(cb, def.to._def, midVar, outVar, failStmt, lines, pureMode);
+      return;
+    }
+    case 'lazy': {
+      const holder = {
+        c: undefined as CompiledSchema<any> | undefined,
+        get: def.getter,
+      };
+      const holderRef = cb.addExt('lz', holder);
+      const compileRef = cb.addExt('cmp', compileSchema);
+      const compVar = cb.nextVar('lc');
+      lines.push(`const ${compVar} = ${holderRef}.c || (${holderRef}.c = ${compileRef}(${holderRef}.get()));`);
+      if (pureMode) {
+        lines.push(`if (!${compVar}.is(${inExpr})) ${failStmt}`);
+      } else {
+        const failRef = cb.addExt('FAIL', FAIL);
+        lines.push(`const ${outVar} = ${compVar}.fastParse(${inExpr});`);
+        lines.push(`if (${outVar} === ${failRef}) ${failStmt}`);
+      }
+      return;
+    }
   }
 }
 
@@ -1035,6 +1062,17 @@ function collectIssuesInto(
       collectIssuesInto(def.left._def, val, path, issues);
       collectIssuesInto(def.right._def, val, path, issues);
       return val;
+    }
+    case 'pipe': {
+      const before = issues.length;
+      const mid = collectIssuesInto(def.from._def, val, path, issues);
+      if (issues.length === before) {
+        return collectIssuesInto(def.to._def, mid, path, issues);
+      }
+      return mid;
+    }
+    case 'lazy': {
+      return collectIssuesInto(def.getter()._def, val, path, issues);
     }
   }
 }
@@ -1436,6 +1474,17 @@ function emitStringifyExpr(
       const itemFn = compileStringify(def.item._def);
       const fnRef = cb.addExt('sArr', itemFn);
       return `((a) => { const l = a.length; if (l === 0) return "[]"; let r = "[" + ${fnRef}(a[0]); for (let i = 1; i < l; i++) r += "," + ${fnRef}(a[i]); return r + "]"; })(${valExpr})`;
+    }
+    case 'pipe':
+      return emitStringifyExpr(cb, def.to._def, valExpr);
+    case 'lazy': {
+      const holder = {
+        fn: undefined as ((v: any) => string) | undefined,
+        get: def.getter,
+      };
+      const holderRef = cb.addExt('slz', holder);
+      const compileRef = cb.addExt('scmp', compileSchema);
+      return `((${holderRef}.fn || (${holderRef}.fn = ${compileRef}(${holderRef}.get()).stringify))(${valExpr}))`;
     }
     default:
       return `JSON.stringify(${valExpr})`;

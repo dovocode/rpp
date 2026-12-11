@@ -1,20 +1,21 @@
 use crate::http::{
-    classify_content_type, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
-    ResponseSink, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_NONE, CT_OCTET, CT_TEXT,
-    CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
+    classify_content_type, BodyStreamRx, DateCache, HttpResponse, PendingRequest, ResponseSink,
+    SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_NONE, CT_OCTET, CT_TEXT, CT_TOML, IN_CT_JSON,
+    IN_CT_MULTIPART, IN_CT_NONE,
 };
 use crate::middleware::{
     encoding_header_value, NativeMiddlewareStack, RateLimitDecision, ENC_NONE,
 };
 use crate::router::{
     method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_IP,
-    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
+    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, FLAG_STREAM_BODY, METHOD_HEAD, METHOD_OPTIONS,
+    NOT_FOUND_ROUTE_ID,
 };
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Response, StatusCode, Uri};
-use std::sync::{Arc, OnceLock};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::OnceLock;
+use tokio::sync::mpsc;
 
 static CL_CACHE: OnceLock<Vec<HeaderValue>> = OnceLock::new();
 
@@ -58,7 +59,39 @@ pub fn prepare_http_request_with_sink<F>(
     method_str: &str,
     uri: &Uri,
     headers: &HeaderMap,
+    body: Vec<u8>,
+    peer_ip: &str,
+    router: &AppRouter,
+    middlewares: &NativeMiddlewareStack,
+    date_cache: &DateCache,
+    alt_svc_hv: Option<&HeaderValue>,
+    make_sink: F,
+) -> PreparedDispatch
+where
+    F: FnOnce() -> ResponseSink,
+{
+    prepare_http_request_with_sink_and_stream(
+        method_str,
+        uri,
+        headers,
+        body,
+        None,
+        peer_ip,
+        router,
+        middlewares,
+        date_cache,
+        alt_svc_hv,
+        make_sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_http_request_with_sink_and_stream<F>(
+    method_str: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
     mut body: Vec<u8>,
+    body_stream: Option<BodyStreamRx>,
     peer_ip: &str,
     router: &AppRouter,
     middlewares: &NativeMiddlewareStack,
@@ -91,8 +124,8 @@ where
     let path_str = uri.path();
     let query_opt = uri.query();
 
-    // Only inspect Content-Type when there is a body (avoids HeaderMap hash lookup on GET/HEAD)
-    let in_ct = if !body.is_empty() {
+    // Only inspect Content-Type when there is a body or body stream
+    let in_ct = if !body.is_empty() || body_stream.is_some() {
         headers
             .get(http::header::CONTENT_TYPE)
             .map(|v| classify_content_type(v.as_bytes()))
@@ -127,16 +160,34 @@ where
         } else {
             None
         };
-        let cookie_header = if middlewares
+        let cookie_joined: Option<Vec<u8>> = if middlewares
             .jwt_auth
             .as_ref()
             .and_then(|j| j.cookie_name())
             .is_some()
         {
-            headers.get(http::header::COOKIE).map(|v| v.as_bytes())
+            let mut it = headers.get_all(http::header::COOKIE).iter();
+            if let Some(first) = it.next() {
+                if let Some(second) = it.next() {
+                    let mut buf = Vec::with_capacity(first.len() + second.len() + 2);
+                    buf.extend_from_slice(first.as_bytes());
+                    buf.extend_from_slice(b"; ");
+                    buf.extend_from_slice(second.as_bytes());
+                    for next_c in it {
+                        buf.extend_from_slice(b"; ");
+                        buf.extend_from_slice(next_c.as_bytes());
+                    }
+                    Some(buf)
+                } else {
+                    Some(first.as_bytes().to_vec())
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
+        let cookie_header = cookie_joined.as_deref();
         if let Some(ref comp) = middlewares.compression {
             accept_enc = headers
                 .get(http::header::ACCEPT_ENCODING)
@@ -338,35 +389,43 @@ where
                 None
             };
 
-            let mut body_bytes = if (flags & FLAG_NEEDS_BODY) != 0 {
+            let mut body_bytes = if (flags & FLAG_STREAM_BODY) == 0 && (flags & FLAG_NEEDS_BODY) != 0
+            {
                 Some(std::mem::take(&mut body))
+            } else {
+                None
+            };
+            let req_body_stream = if (flags & FLAG_STREAM_BODY) != 0 {
+                body_stream
             } else {
                 None
             };
 
             let mut body_validated = false;
-            if let Some(validator) = body_validator {
-                if in_ct == IN_CT_NONE || in_ct == IN_CT_JSON {
-                    let raw_slice = body_bytes.as_deref().unwrap_or(&[]);
-                    match validator.validate_json_bytes(raw_slice) {
-                        Ok(maybe_canonical) => {
-                            if let Some(canonical) = maybe_canonical {
-                                body_bytes = Some(canonical);
+            if req_body_stream.is_none() {
+                if let Some(validator) = body_validator {
+                    if in_ct == IN_CT_NONE || in_ct == IN_CT_JSON {
+                        let raw_slice = body_bytes.as_deref().unwrap_or(&[]);
+                        match validator.validate_json_bytes(raw_slice) {
+                            Ok(maybe_canonical) => {
+                                if let Some(canonical) = maybe_canonical {
+                                    body_bytes = Some(canonical);
+                                }
+                                body_validated = true;
                             }
-                            body_validated = true;
-                        }
-                        Err(err_json) => {
-                            return PreparedDispatch::Immediate(build_http_response(
-                                HttpResponse::simple(400, CT_JSON, err_json),
-                                date_cache,
-                                is_head,
-                                if has_native_mw { Some(middlewares) } else { None },
-                                origin_owned.as_deref(),
-                                rate_decision.as_ref(),
-                                req_id_owned.as_deref(),
-                                accept_enc,
-                                alt_svc_hv,
-                            ));
+                            Err(err_json) => {
+                                return PreparedDispatch::Immediate(build_http_response(
+                                    HttpResponse::simple(400, CT_JSON, err_json),
+                                    date_cache,
+                                    is_head,
+                                    if has_native_mw { Some(middlewares) } else { None },
+                                    origin_owned.as_deref(),
+                                    rate_decision.as_ref(),
+                                    req_id_owned.as_deref(),
+                                    accept_enc,
+                                    alt_svc_hv,
+                                ));
+                            }
                         }
                     }
                 }
@@ -389,6 +448,7 @@ where
                 query: owned_query,
                 headers: packed_headers,
                 body: body_bytes,
+                body_stream: req_body_stream,
                 jwt_payload,
                 peer_ip: owned_peer_ip,
                 resp_tx,
@@ -446,58 +506,6 @@ pub fn finalize_http_response(
         alt_svc_hv,
     );
     (head, body, None)
-}
-
-/// Async single-request wrapper used by bodyful HTTP/2 streams.
-#[allow(clippy::too_many_arguments)]
-pub async fn dispatch_http_request<D: RequestDispatcher>(
-    method_str: &str,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: Vec<u8>,
-    peer_ip: &str,
-    router: &Arc<AppRouter>,
-    middlewares: &Arc<NativeMiddlewareStack>,
-    dispatcher: &Arc<D>,
-    date_cache: &DateCache,
-    alt_svc_hv: Option<&HeaderValue>,
-) -> (
-    Response<()>,
-    Bytes,
-    Option<mpsc::UnboundedReceiver<Option<Vec<u8>>>>,
-) {
-    let mut rx_slot: Option<oneshot::Receiver<HttpResponse>> = None;
-    match prepare_http_request_with_sink(
-        method_str,
-        uri,
-        headers,
-        body,
-        peer_ip,
-        router,
-        middlewares,
-        date_cache,
-        alt_svc_hv,
-        || {
-            let (tx, rx) = oneshot::channel();
-            rx_slot = Some(rx);
-            ResponseSink::Oneshot(tx)
-        },
-    ) {
-        PreparedDispatch::Immediate((head, body)) => (head, body, None),
-        PreparedDispatch::ImmediateStream((head, rx)) => (head, Bytes::new(), Some(rx)),
-        PreparedDispatch::Pending { pending, ctx } => {
-            dispatcher.enqueue(pending);
-            let response = match rx_slot.unwrap().await {
-                Ok(r) => r,
-                Err(_) => HttpResponse::simple_slice(
-                    500,
-                    CT_JSON,
-                    b"{\"error\":\"Internal Server Error\"}",
-                ),
-            };
-            finalize_http_response(response, &ctx, middlewares, date_cache, alt_svc_hv)
-        }
-    }
 }
 
 fn append_raw_header_lines(raw: &[u8], hdrs: &mut HeaderMap) {

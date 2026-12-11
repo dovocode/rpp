@@ -68,6 +68,8 @@ export class RppContext<
   private _abortCtrl: AbortController | undefined;
   _onWatchAbort: (() => void) | undefined;
   private _watchAbortAttached = false;
+  _bodyStreamFactory: (() => ReadableStream<Uint8Array>) | undefined;
+  private _bodyStreamInstance: ReadableStream<Uint8Array> | undefined;
 
   _status = 200;
   _ct = CT_TEXT;
@@ -125,6 +127,8 @@ export class RppContext<
     this._abortCtrl = undefined;
     this._onWatchAbort = undefined;
     this._watchAbortAttached = false;
+    this._bodyStreamFactory = undefined;
+    this._bodyStreamInstance = undefined;
     this._status = defaultStatus;
     this._ct = CT_TEXT;
     this._body = null;
@@ -214,6 +218,34 @@ export class RppContext<
   reqHeader(name: string): string | undefined {
     const hdrs = this.headers as Record<string, string | undefined>;
     return hdrs[name.toLowerCase()];
+  }
+
+  bodyStream(): ReadableStream<Uint8Array> {
+    if (this._bodyStreamInstance !== undefined) {
+      return this._bodyStreamInstance;
+    }
+    if (this._bodyStreamFactory !== undefined) {
+      this._bodyStreamInstance = this._bodyStreamFactory();
+      return this._bodyStreamInstance;
+    }
+    const raw = this.body;
+    let bytes: Uint8Array | null = null;
+    if (raw instanceof Uint8Array) {
+      bytes = raw;
+    } else if (typeof raw === 'string') {
+      bytes = raw.length > 0 ? Buffer.from(raw, 'utf8') : null;
+    } else if (raw !== undefined && raw !== null) {
+      bytes = Buffer.from(JSON.stringify(raw), 'utf8');
+    }
+    this._bodyStreamInstance = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (bytes && bytes.byteLength > 0) {
+          controller.enqueue(bytes);
+        }
+        controller.close();
+      },
+    });
+    return this._bodyStreamInstance;
   }
 
   private _appendSingleHeader(name: string, value: string): void {

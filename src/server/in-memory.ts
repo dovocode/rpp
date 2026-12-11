@@ -1,6 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
-import type { ServerOptions, StaticOptions } from './types.js';
+import { parseCookies } from './cookies.js';
+import { loadNativeBinding, type NativeJwtInstance } from './native.js';
+import type {
+  CorsMiddlewareOptions,
+  JwtMiddlewareOptions,
+  RateLimitOptions,
+  ServerOptions,
+  StaticOptions,
+} from './types.js';
+import { normalizeJwtKey } from '../jwt/index.js';
 
 export function resolveClientIp(
   peerIp: string,
@@ -259,4 +269,284 @@ export function tryServeStaticInMemory(
   }
 
   return null;
+}
+
+export interface InMemoryNativeMwConfig {
+  cors: CorsMiddlewareOptions | null;
+  securityHeaders: ReadonlyArray<readonly [string, string]> | null;
+  requestIdHeader: string | null;
+  rateLimit: RateLimitOptions | null;
+  jwt: JwtMiddlewareOptions | null;
+}
+
+export interface InMemoryRateLimitBucket {
+  count: number;
+  resetAt: number;
+}
+
+export interface InMemoryNativeState {
+  rateBuckets: Map<string, InMemoryRateLimitBucket>;
+  jwtEngine: NativeJwtInstance | null;
+  jwtSource: JwtMiddlewareOptions | null;
+}
+
+export function createInMemoryNativeState(): InMemoryNativeState {
+  return {
+    rateBuckets: new Map(),
+    jwtEngine: null,
+    jwtSource: null,
+  };
+}
+
+function isJwtPathExcluded(path: string, exclude: readonly string[] | undefined): boolean {
+  if (!exclude || exclude.length === 0) return false;
+  for (const pat of exclude) {
+    if (pat.endsWith('*')) {
+      if (path.startsWith(pat.slice(0, -1))) return true;
+    } else if (path === pat) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveCorsAllowOrigin(
+  cors: CorsMiddlewareOptions,
+  reqOrigin: string | undefined,
+): { allowOrigin: string | null; varyOrigin: boolean } {
+  const origin = cors.origin ?? '*';
+  if (origin === '*') {
+    if (cors.credentials && reqOrigin) {
+      return { allowOrigin: reqOrigin, varyOrigin: true };
+    }
+    return { allowOrigin: '*', varyOrigin: false };
+  }
+  if (origin === true) {
+    return reqOrigin
+      ? { allowOrigin: reqOrigin, varyOrigin: true }
+      : { allowOrigin: null, varyOrigin: true };
+  }
+  const allowed = typeof origin === 'string' ? [origin] : origin;
+  if (reqOrigin && allowed.includes(reqOrigin)) {
+    return { allowOrigin: reqOrigin, varyOrigin: true };
+  }
+  return { allowOrigin: null, varyOrigin: true };
+}
+
+function getOrBuildInMemoryJwt(
+  cfg: JwtMiddlewareOptions,
+  state: InMemoryNativeState,
+): NativeJwtInstance {
+  if (state.jwtEngine && state.jwtSource === cfg) {
+    return state.jwtEngine;
+  }
+  const binding = loadNativeBinding();
+  const alg = cfg.alg ?? 'HS256';
+  const engine =
+    'publicKey' in cfg && cfg.publicKey !== undefined
+      ? binding.NativeJwt.asymmetric(
+          alg,
+          null,
+          normalizeJwtKey(cfg.publicKey),
+          cfg.iss ?? null,
+          cfg.aud ?? null,
+          cfg.clockTolerance ?? 0,
+        )
+      : new binding.NativeJwt(
+          (cfg as { secret: string }).secret,
+          alg,
+          cfg.iss ?? null,
+          cfg.aud ?? null,
+          cfg.clockTolerance ?? 0,
+        );
+  state.jwtEngine = engine;
+  state.jwtSource = cfg;
+  return engine;
+}
+
+export interface InMemoryPreCheckResult {
+  earlyResponse?: Response;
+  jwtClaims?: Record<string, unknown>;
+  applyResponseHeaders: (res: Response) => Response;
+}
+
+/**
+ * Mirrors Rust native core middlewares (`requestId`, `cors`, `helmet`/`securityHeaders`,
+ * `rateLimit`, and `jwt`) for `app.request()` and `createClient(app)` in-memory tests.
+ */
+export function runInMemoryNativeMiddlewares(
+  config: InMemoryNativeMwConfig,
+  state: InMemoryNativeState,
+  method: string,
+  path: string,
+  headers: Record<string, string | undefined>,
+  peerIp: string,
+): InMemoryPreCheckResult {
+  const extraRespHeaders: Array<[string, string]> = [];
+
+  // 1. Request ID
+  if (config.requestIdHeader) {
+    const hdrName = config.requestIdHeader.toLowerCase();
+    const existing = headers[hdrName]?.trim();
+    const rid = existing && existing.length > 0 ? existing : randomUUID();
+    extraRespHeaders.push([hdrName, rid]);
+    if (!existing) {
+      headers[hdrName] = rid;
+    }
+  }
+
+  // 2. Security headers (Helmet)
+  if (config.securityHeaders) {
+    for (const [k, v] of config.securityHeaders) {
+      extraRespHeaders.push([k, v]);
+    }
+  }
+
+  // 3. CORS response headers + OPTIONS preflight short-circuit
+  const reqOrigin = headers['origin'];
+  if (config.cors) {
+    const { allowOrigin, varyOrigin } = resolveCorsAllowOrigin(config.cors, reqOrigin);
+    if (method === 'OPTIONS' && reqOrigin) {
+      const preflightHeaders = new Headers();
+      if (allowOrigin) preflightHeaders.set('access-control-allow-origin', allowOrigin);
+      if (config.cors.credentials) preflightHeaders.set('access-control-allow-credentials', 'true');
+      const methods = config.cors.methods
+        ? typeof config.cors.methods === 'string'
+          ? config.cors.methods
+          : config.cors.methods.join(',')
+        : 'GET,HEAD,PUT,PATCH,POST,DELETE';
+      preflightHeaders.set('access-control-allow-methods', methods);
+      const allowHdrs = config.cors.allowedHeaders
+        ? typeof config.cors.allowedHeaders === 'string'
+          ? config.cors.allowedHeaders
+          : config.cors.allowedHeaders.join(',')
+        : headers['access-control-request-headers'];
+      if (allowHdrs) preflightHeaders.set('access-control-allow-headers', allowHdrs);
+      if (config.cors.maxAge !== undefined) {
+        preflightHeaders.set('access-control-max-age', String(config.cors.maxAge));
+      }
+      if (varyOrigin) preflightHeaders.append('vary', 'Origin');
+      for (const [k, v] of extraRespHeaders) {
+        preflightHeaders.set(k, v);
+      }
+      return {
+        earlyResponse: new Response(null, { status: 204, headers: preflightHeaders }),
+        applyResponseHeaders: (r) => r,
+      };
+    }
+
+    if (allowOrigin) extraRespHeaders.push(['access-control-allow-origin', allowOrigin]);
+    if (config.cors.credentials) extraRespHeaders.push(['access-control-allow-credentials', 'true']);
+    if (config.cors.exposedHeaders) {
+      const exposed =
+        typeof config.cors.exposedHeaders === 'string'
+          ? config.cors.exposedHeaders
+          : config.cors.exposedHeaders.join(',');
+      if (exposed) extraRespHeaders.push(['access-control-expose-headers', exposed]);
+    }
+    if (varyOrigin) extraRespHeaders.push(['vary', 'Origin']);
+  }
+
+  // 4. Native-mode in-memory Rate Limiter (custom store/keyGenerator run as JS middleware instead)
+  let rateExceeded = false;
+  if (config.rateLimit && !config.rateLimit.store && !config.rateLimit.keyGenerator) {
+    const rl = config.rateLimit;
+    const keyHdr = rl.keyHeader?.toLowerCase();
+    const key = (keyHdr ? headers[keyHdr]?.trim() : undefined) || peerIp || '127.0.0.1';
+    const now = Date.now();
+    let bucket = state.rateBuckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 1, resetAt: now + rl.windowMs };
+      state.rateBuckets.set(key, bucket);
+    } else {
+      bucket.count += 1;
+    }
+    const remaining = Math.max(0, rl.max - bucket.count);
+    const resetSec = Math.ceil(bucket.resetAt / 1000);
+    if (rl.headers !== false) {
+      extraRespHeaders.push(['x-ratelimit-limit', String(rl.max)]);
+      extraRespHeaders.push(['x-ratelimit-remaining', String(remaining)]);
+      extraRespHeaders.push(['x-ratelimit-reset', String(resetSec)]);
+    }
+    if (bucket.count > rl.max) {
+      rateExceeded = true;
+    }
+  }
+
+  const applyResponseHeaders = (res: Response): Response => {
+    if (extraRespHeaders.length === 0) return res;
+    const merged = new Headers(res.headers);
+    for (const [k, v] of extraRespHeaders) {
+      if (k === 'vary') {
+        const cur = merged.get('vary');
+        if (!cur) merged.set('vary', v);
+        else if (!cur.toLowerCase().includes(v.toLowerCase())) merged.set('vary', `${cur}, ${v}`);
+      } else if (!merged.has(k)) {
+        merged.set(k, v);
+      }
+    }
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: merged,
+    });
+  };
+
+  if (rateExceeded) {
+    return {
+      earlyResponse: applyResponseHeaders(
+        new Response('{"error":"Too Many Requests"}', {
+          status: 429,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        }),
+      ),
+      applyResponseHeaders,
+    };
+  }
+
+  // 5. Native JWT auth (verifies using the exact same Rust NativeJwt engine!)
+  let jwtClaims: Record<string, unknown> | undefined;
+  if (config.jwt && !isJwtPathExcluded(path, config.jwt.exclude)) {
+    let token: string | undefined;
+    const auth = headers['authorization'];
+    if (auth && auth.length > 7 && auth.slice(0, 7).toLowerCase() === 'bearer ') {
+      token = auth.slice(7).trim();
+    } else if (config.jwt.cookie && headers['cookie']) {
+      const cookies = parseCookies(headers['cookie']);
+      token = cookies[config.jwt.cookie];
+    }
+
+    if (!token) {
+      if (!config.jwt.optional) {
+        return {
+          earlyResponse: applyResponseHeaders(
+            new Response('{"error":"Missing authentication token"}', {
+              status: 401,
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+            }),
+          ),
+          applyResponseHeaders,
+        };
+      }
+    } else {
+      try {
+        const engine = getOrBuildInMemoryJwt(config.jwt, state);
+        const payloadJson = engine.verifyJson(token);
+        jwtClaims = JSON.parse(payloadJson) as Record<string, unknown>;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Invalid token';
+        return {
+          earlyResponse: applyResponseHeaders(
+            new Response(JSON.stringify({ error: reason }), {
+              status: 401,
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+            }),
+          ),
+          applyResponseHeaders,
+        };
+      }
+    }
+  }
+
+  return { jwtClaims, applyResponseHeaders };
 }

@@ -13,8 +13,10 @@ export {
 export { compileSchema, escStr } from './compiler.js';
 export { defToJsonSchema, schemaLikeToJsonSchema } from './json-schema.js';
 export {
+  BRAND,
   SchemaError,
   type BinaryCheck,
+  type Branded,
   type FileCheck,
   type InferInput,
   type InferOutput,

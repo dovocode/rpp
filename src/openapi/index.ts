@@ -1,6 +1,11 @@
 import { isRppSchema } from '../schema/builders.js';
 import { defToJsonSchema, isOptionalSchemaDef } from '../schema/json-schema.js';
-import type { HttpMethod, OpenApiOptions, RouteSchemas } from '../server/types.js';
+import type {
+  HttpMethod,
+  OpenApiOptions,
+  OpenApiResponseSpec,
+  RouteSchemas,
+} from '../server/types.js';
 
 export interface OpenApiRouteMeta {
   readonly method: HttpMethod;
@@ -130,6 +135,15 @@ export function generateOpenApiDocument(
     if (schemas?.tags && schemas.tags.length > 0) operation.tags = [...schemas.tags];
     if (schemas?.operationId) operation.operationId = schemas.operationId;
     if (schemas?.deprecated) operation.deprecated = true;
+    if (schemas?.security !== undefined) {
+      operation.security = schemas.security.map((req) => {
+        const obj: Record<string, string[]> = {};
+        for (const [scheme, scopes] of Object.entries(req)) {
+          obj[scheme] = [...scopes];
+        }
+        return obj;
+      });
+    }
     if (parameters.length > 0) operation.parameters = parameters;
 
     if (schemas?.body) {
@@ -145,20 +159,68 @@ export function generateOpenApiDocument(
     }
 
     const statusStr = String(route.defaultStatus || 200);
-    const responseEntry: Record<string, unknown> = {
-      description: route.defaultStatus === 204 ? 'No Content' : 'Success',
-    };
-    if (schemas?.response) {
-      responseEntry.content = {
-        'application/json': {
-          schema: standardSchemaToJsonSchema(schemas.response),
-        },
+    const responses: Record<string, unknown> = {};
+
+    const isStandardSchema = (v: unknown): boolean =>
+      typeof v === 'object' && v !== null && '~standard' in v;
+
+    const buildResponseEntry = (
+      code: string,
+      spec: unknown,
+    ): Record<string, unknown> => {
+      if (isStandardSchema(spec)) {
+        return {
+          description: defaultStatusDescription(code),
+          content: {
+            'application/json': {
+              schema: standardSchemaToJsonSchema(spec),
+            },
+          },
+        };
+      }
+      const typed = spec as OpenApiResponseSpec;
+      const entry: Record<string, unknown> = {
+        description: typed.description ?? defaultStatusDescription(code),
       };
-    }
-    const responses: Record<string, unknown> = {
-      [statusStr]: responseEntry,
+      if (typed.headers && Object.keys(typed.headers).length > 0) {
+        entry.headers = typed.headers;
+      }
+      if (typed.schema) {
+        const ct = typed.contentType ?? 'application/json';
+        entry.content = {
+          [ct]: {
+            schema: standardSchemaToJsonSchema(typed.schema),
+          },
+        };
+      }
+      return entry;
     };
-    if (schemas?.params || schemas?.query || schemas?.headers || schemas?.body) {
+
+    if (schemas?.responses && Object.keys(schemas.responses).length > 0) {
+      for (const [code, spec] of Object.entries(schemas.responses)) {
+        responses[String(code)] = buildResponseEntry(String(code), spec);
+      }
+      if (schemas.response && !(statusStr in responses)) {
+        responses[statusStr] = buildResponseEntry(statusStr, schemas.response);
+      }
+    } else {
+      const responseEntry: Record<string, unknown> = {
+        description: defaultStatusDescription(statusStr),
+      };
+      if (schemas?.response) {
+        responseEntry.content = {
+          'application/json': {
+            schema: standardSchemaToJsonSchema(schemas.response),
+          },
+        };
+      }
+      responses[statusStr] = responseEntry;
+    }
+
+    if (
+      (schemas?.params || schemas?.query || schemas?.headers || schemas?.body) &&
+      !('400' in responses)
+    ) {
       responses['400'] = {
         description: 'Validation failed',
         content: {
@@ -210,8 +272,48 @@ export function generateOpenApiDocument(
   if (options.securitySchemes && Object.keys(options.securitySchemes).length > 0) {
     doc.components = { securitySchemes: options.securitySchemes };
   }
+  if (options.security && options.security.length > 0) {
+    doc.security = options.security.map((req) => {
+      const obj: Record<string, string[]> = {};
+      for (const [scheme, scopes] of Object.entries(req)) {
+        obj[scheme] = [...scopes];
+      }
+      return obj;
+    });
+  }
 
   return doc;
+}
+
+function defaultStatusDescription(code: string): string {
+  switch (code) {
+    case '200':
+      return 'Success';
+    case '201':
+      return 'Created';
+    case '202':
+      return 'Accepted';
+    case '204':
+      return 'No Content';
+    case '400':
+      return 'Bad Request';
+    case '401':
+      return 'Unauthorized';
+    case '403':
+      return 'Forbidden';
+    case '404':
+      return 'Not Found';
+    case '409':
+      return 'Conflict';
+    case '422':
+      return 'Unprocessable Entity';
+    case '429':
+      return 'Too Many Requests';
+    case '500':
+      return 'Internal Server Error';
+    default:
+      return `HTTP ${code}`;
+  }
 }
 
 export function renderDocsHtml(specPath: string, title: string): string {

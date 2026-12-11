@@ -14,19 +14,20 @@
 //! interoperability with browsers, curl, `h3`, `quiche`, and `nghttp3`.
 
 use crate::http::{
-    classify_content_type, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
-    ResponseSink, ServerConfig, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON, CT_NONE, CT_OCTET,
-    CT_TEXT, CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
+    classify_content_type, BodyStreamRx, DateCache, HttpResponse, PendingRequest,
+    RequestDispatcher, ResponseSink, ServerConfig, SmallBytes, CT_FORM_URLENC, CT_HTML, CT_JSON,
+    CT_NONE, CT_OCTET, CT_TEXT, CT_TOML, IN_CT_JSON, IN_CT_MULTIPART, IN_CT_NONE,
 };
 use crate::middleware::{
     encoding_header_value, NativeMiddlewareStack, RateLimitDecision, ENC_NONE,
 };
 use crate::router::{
     method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_IP,
-    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
+    FLAG_NEEDS_PATH, FLAG_NEEDS_QUERY, FLAG_STREAM_BODY, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS,
+    NOT_FOUND_ROUTE_ID,
 };
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 // HTTP/3 Control stream payload:
 // Stream type 0x00 (Control) + Frame type 0x04 (SETTINGS) + Len 0x04
@@ -1025,17 +1026,29 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         } else {
             None
         };
-        let cookie_header = if ctx
+        let cookie_joined: Option<Vec<u8>> = if ctx
             .middlewares
             .jwt_auth
             .as_ref()
             .and_then(|j| j.cookie_name())
             .is_some()
         {
-            find_header(&parsed.headers, &scratch, b"cookie")
+            let mut joined: Option<Vec<u8>> = None;
+            for (k, v) in &parsed.headers {
+                if k.as_bytes(&scratch).eq_ignore_ascii_case(b"cookie") {
+                    if let Some(ref mut buf) = joined {
+                        buf.extend_from_slice(b"; ");
+                        buf.extend_from_slice(v.as_bytes(&scratch));
+                    } else {
+                        joined = Some(v.as_bytes(&scratch).to_vec());
+                    }
+                }
+            }
+            joined
         } else {
             None
         };
+        let cookie_header = cookie_joined.as_deref();
         if let Some(ref comp) = ctx.middlewares.compression {
             accept_enc = find_header(&parsed.headers, &scratch, b"accept-encoding")
                 .map(|v| comp.negotiate(v))
@@ -1271,8 +1284,87 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         None
     };
 
-    // Step 5: Read request body DATA frames ONLY if route needs body
-    let mut body_bytes: Option<Vec<u8>> = if (flags & FLAG_NEEDS_BODY) != 0
+    // Step 5: Read or stream request body DATA frames
+    let is_stream_body = (flags & FLAG_STREAM_BODY) != 0;
+    let mut body_stream_rx: Option<BodyStreamRx> = None;
+    let mut body_pump_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+    let mut body_bytes: Option<Vec<u8>> = if is_stream_body {
+        let (body_tx, body_rx) = mpsc::channel::<Result<Vec<u8>, String>>(16);
+        body_stream_rx = Some(body_rx);
+        let initial_data: Vec<u8> = match heap_buf {
+            Some(mut v) => {
+                if after_hdr_pos > 0 {
+                    v.drain(..after_hdr_pos);
+                }
+                v
+            }
+            None => stack_buf[after_hdr_pos..filled].to_vec(),
+        };
+        let initial_eof = eof;
+        body_pump_handle = Some(tokio::spawn(async move {
+            let mut stream_data = initial_data;
+            let mut is_eof = initial_eof;
+            let mut parse_pos = 0usize;
+            let mut active_data_rem: usize = 0;
+
+            loop {
+                while parse_pos < stream_data.len() {
+                    if active_data_rem > 0 {
+                        let avail = stream_data.len() - parse_pos;
+                        let take = active_data_rem.min(avail).min(65536);
+                        let chunk = stream_data[parse_pos..parse_pos + take].to_vec();
+                        parse_pos += take;
+                        active_data_rem -= take;
+                        if body_tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let Some((ftype, c1)) = decode_quic_varint(&stream_data[parse_pos..]) else {
+                        break;
+                    };
+                    let Some((flen, c2)) = decode_quic_varint(&stream_data[parse_pos + c1..]) else {
+                        break;
+                    };
+                    let pstart = parse_pos + c1 + c2;
+                    if ftype == 0x00 {
+                        parse_pos = pstart;
+                        active_data_rem = flen as usize;
+                    } else {
+                        let Some(pend) = pstart.checked_add(flen as usize) else {
+                            return;
+                        };
+                        if pend > stream_data.len() {
+                            break;
+                        }
+                        parse_pos = pend;
+                    }
+                }
+                if is_eof {
+                    break;
+                }
+                if parse_pos > 0 {
+                    stream_data.drain(..parse_pos);
+                    parse_pos = 0;
+                }
+                let old_len = stream_data.len();
+                stream_data.resize(old_len + 16384, 0);
+                match recv.read(&mut stream_data[old_len..]).await {
+                    Ok(Some(n)) => stream_data.truncate(old_len + n),
+                    Ok(None) => {
+                        stream_data.truncate(old_len);
+                        is_eof = true;
+                    }
+                    Err(e) => {
+                        let _ = body_tx.send(Err(format!("QUIC read error: {e}"))).await;
+                        return;
+                    }
+                }
+            }
+        }));
+        None
+    } else if (flags & FLAG_NEEDS_BODY) != 0
         && !matches!(method_idx, METHOD_GET | METHOD_HEAD | METHOD_OPTIONS)
     {
         let mut body_buf = Vec::new();
@@ -1358,29 +1450,31 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
 
     // Step 6: Native Rust JSON schema pre-validation
     let mut body_validated = false;
-    if let Some(validator) = body_validator {
-        if in_ct == IN_CT_NONE || in_ct == IN_CT_JSON {
-            let raw_slice = body_bytes.as_deref().unwrap_or(&[]);
-            match validator.validate_json_bytes(raw_slice) {
-                Ok(maybe_canonical) => {
-                    if let Some(canonical) = maybe_canonical {
-                        body_bytes = Some(canonical);
+    if !is_stream_body {
+        if let Some(validator) = body_validator {
+            if in_ct == IN_CT_NONE || in_ct == IN_CT_JSON {
+                let raw_slice = body_bytes.as_deref().unwrap_or(&[]);
+                match validator.validate_json_bytes(raw_slice) {
+                    Ok(maybe_canonical) => {
+                        if let Some(canonical) = maybe_canonical {
+                            body_bytes = Some(canonical);
+                        }
+                        body_validated = true;
                     }
-                    body_validated = true;
-                }
-                Err(err_json) => {
-                    let (wire, off) = encode_h3_response_frame(
-                        &HttpResponse::simple(400, CT_JSON, err_json),
-                        &ctx.date_cache,
-                        is_head,
-                        if has_native_mw { Some(&ctx.middlewares) } else { None },
-                        origin_owned.as_deref(),
-                        rate_decision.as_ref(),
-                        req_id_owned.as_deref(),
-                        accept_enc,
-                    );
-                    write_h3_and_finish(&mut send, &wire[off..]).await;
-                    return;
+                    Err(err_json) => {
+                        let (wire, off) = encode_h3_response_frame(
+                            &HttpResponse::simple(400, CT_JSON, err_json),
+                            &ctx.date_cache,
+                            is_head,
+                            if has_native_mw { Some(&ctx.middlewares) } else { None },
+                            origin_owned.as_deref(),
+                            rate_decision.as_ref(),
+                            req_id_owned.as_deref(),
+                            accept_enc,
+                        );
+                        write_h3_and_finish(&mut send, &wire[off..]).await;
+                        return;
+                    }
                 }
             }
         }
@@ -1393,7 +1487,7 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
     };
 
     // Step 7: Dispatch to JS batch bridge
-    let (resp_tx, resp_rx) = oneshot::channel();
+    let (resp_tx, mut resp_rx) = oneshot::channel();
     let pending = PendingRequest {
         route_id,
         method_code: method_idx as u8,
@@ -1404,16 +1498,29 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         query: owned_query,
         headers: packed_headers,
         body: body_bytes,
+        body_stream: body_stream_rx,
         jwt_payload,
         peer_ip: owned_peer_ip,
         resp_tx: ResponseSink::Oneshot(resp_tx),
     };
     ctx.dispatcher.enqueue(pending);
 
-    let mut response = match resp_rx.await {
-        Ok(r) => r,
-        Err(_) => HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}"),
+    let mut response = tokio::select! {
+        biased;
+        res = &mut resp_rx => match res {
+            Ok(r) => r,
+            Err(_) => HttpResponse::simple_slice(500, CT_JSON, b"{\"error\":\"Internal Server Error\"}"),
+        },
+        _ = send.stopped() => {
+            if let Some(h) = body_pump_handle {
+                h.abort();
+            }
+            return;
+        }
     };
+    if let Some(h) = body_pump_handle {
+        h.abort();
+    }
 
     if let Some(mut stream_rx) = response.stream_rx.take() {
         // Streaming HTTP/3 response: send HEADERS frame (no content-length), then DATA frame per chunk!
@@ -1424,7 +1531,6 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
             extra_headers: response.extra_headers,
             stream_rx: None,
         };
-        // Temporarily mark status 204-style? Better: encode stream HEADERS cleanly without content-length
         let (wire, off) = encode_h3_stream_headers_frame(
             &head_resp,
             &ctx.date_cache,
@@ -1439,19 +1545,31 @@ async fn handle_h3_bidi_stream<D: RequestDispatcher>(
         }
         if !is_head && head_resp.status != 204 && head_resp.status != 304 {
             let mut frame_buf = Vec::with_capacity(1024);
-            while let Some(maybe_chunk) = stream_rx.recv().await {
-                let Some(chunk) = maybe_chunk else {
-                    break;
-                };
-                if chunk.is_empty() {
-                    continue;
-                }
-                frame_buf.clear();
-                frame_buf.push(0x00); // DATA frame
-                encode_quic_varint(chunk.len() as u64, &mut frame_buf);
-                frame_buf.extend_from_slice(&chunk);
-                if send.write_all(&frame_buf).await.is_err() {
-                    return;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_item = stream_rx.recv() => {
+                        let Some(maybe_chunk) = maybe_item else {
+                            break;
+                        };
+                        let Some(chunk) = maybe_chunk else {
+                            break;
+                        };
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        frame_buf.clear();
+                        frame_buf.push(0x00); // DATA frame
+                        encode_quic_varint(chunk.len() as u64, &mut frame_buf);
+                        frame_buf.extend_from_slice(&chunk);
+                        if send.write_all(&frame_buf).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ = send.stopped() => {
+                        // Client stopped QUIC stream: drop `stream_rx` so `c.signal` aborts!
+                        return;
+                    }
                 }
             }
         }

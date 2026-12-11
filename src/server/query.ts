@@ -63,7 +63,11 @@ export function parsePackedHeaders(raw: string): Record<string, string> {
     const val = raw.slice(vStart, vEnd);
     if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
       const existing = out[key];
-      out[key] = existing !== undefined ? `${existing}, ${val}` : val;
+      if (existing !== undefined) {
+        out[key] = key === 'cookie' ? `${existing}; ${val}` : `${existing}, ${val}`;
+      } else {
+        out[key] = val;
+      }
     }
     pos = vEnd + 1;
   }

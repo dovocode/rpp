@@ -10,6 +10,7 @@ import {
   SchemaError,
   type ArrayCheck,
   type BinaryCheck,
+  type Branded,
   type DateCheck,
   type FileCheck,
   type InferInput,
@@ -160,8 +161,24 @@ export class BaseSchema<Output, Input = Output> implements SchemaLike<Output, In
     });
   }
 
-  array(): ArraySchema<this> {
-    return new ArraySchema(this);
+  /** Chains the output of this schema as the input to `next` schema. */
+  pipe<Next extends SchemaLike<any, any>>(
+    next: Next,
+  ): BaseSchema<InferOutput<Next>, Input> {
+    return new BaseSchema<InferOutput<Next>, Input>({
+      kind: 'pipe',
+      from: this,
+      to: next,
+    });
+  }
+
+  /** Attaches a compile-time nominal brand with zero runtime overhead. */
+  brand<B extends string | symbol = string>(): BaseSchema<Branded<Output, B>, Input> {
+    return new BaseSchema<Branded<Output, B>, Input>(this._def);
+  }
+
+  array(): ArraySchema<BaseSchema<Output, Input>> {
+    return new ArraySchema<BaseSchema<Output, Input>>(this);
   }
 }
 
@@ -560,6 +577,19 @@ export const s = {
     Prettify<InferOutput<A> & InferOutput<B>>,
     Prettify<InferInput<A> & InferInput<B>>
   > => new BaseSchema({ kind: 'intersection', left, right }),
+
+  /** Lazily resolves a schema for recursive / self-referential data structures (trees, ASTs, comments). */
+  lazy: <Output, Input = Output>(
+    getter: () => SchemaLike<Output, Input>,
+  ): BaseSchema<Output, Input> =>
+    new BaseSchema<Output, Input>({ kind: 'lazy', getter }),
+
+  /** Pipes the validated/transformed output of `from` directly into `to`. */
+  pipe: <A extends SchemaLike, B extends SchemaLike>(
+    from: A,
+    to: B,
+  ): BaseSchema<InferOutput<B>, InferInput<A>> =>
+    new BaseSchema<InferOutput<B>, InferInput<A>>({ kind: 'pipe', from, to }),
 
   coerce: {
     string: (): StringSchema<string | number | boolean | bigint> =>

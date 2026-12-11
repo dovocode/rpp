@@ -2,6 +2,10 @@ import type { StandardSchemaV1 } from '@standard-schema/spec';
 
 export type Prettify<T> = { [K in keyof T]: T[K] } & {};
 
+export const BRAND: unique symbol = Symbol('rpp.schema.brand');
+
+export type Branded<T, B extends string | symbol> = T & { readonly [BRAND]: B };
+
 export interface SchemaIssue extends StandardSchemaV1.Issue {
   readonly message: string;
   readonly path?: ReadonlyArray<PropertyKey>;
@@ -127,7 +131,9 @@ export type SchemaDef =
   | { readonly kind: 'nullable'; readonly inner: SchemaLike }
   | { readonly kind: 'default'; readonly inner: SchemaLike; readonly defaultValue: unknown | (() => unknown) }
   | { readonly kind: 'transform'; readonly inner: SchemaLike; readonly fn: (val: any) => any }
-  | { readonly kind: 'refine'; readonly inner: SchemaLike; readonly fn: (val: any) => boolean; readonly message: string };
+  | { readonly kind: 'refine'; readonly inner: SchemaLike; readonly fn: (val: any) => boolean; readonly message: string }
+  | { readonly kind: 'pipe'; readonly from: SchemaLike; readonly to: SchemaLike }
+  | { readonly kind: 'lazy'; readonly getter: () => SchemaLike };
 
 export interface SchemaLike<Output = any, Input = any> extends StandardSchemaV1<Input, Output> {
   readonly _def: SchemaDef;

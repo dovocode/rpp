@@ -16,8 +16,17 @@ export {
   createCsrfMiddleware,
   createEtagMiddleware,
   createLoggerMiddleware,
+  createRateLimitMiddleware,
+  createRedisRateLimitStore,
   createTimeoutMiddleware,
+  type RedisRateLimitStoreOptions,
 } from './server/middlewares.js';
+export {
+  detectLinuxLibc,
+  getNativeBinaryName,
+  type LibcDetectEnv,
+  type LinuxLibc,
+} from './server/native.js';
 export { generateOpenApiDocument, renderDocsHtml } from './openapi/index.js';
 export {
   BodyParseError,
@@ -95,8 +104,12 @@ export {
   type Middleware,
   type NotFoundHandler,
   type OpenApiOptions,
+  type OpenApiResponseSpec,
   type OpenApiServer,
   type RateLimitOptions,
+  type RateLimitStore,
+  type RateLimitStoreResult,
+  type RedisLikeClient,
   type ResponseInitLike,
   type RouteHandler,
   type RouteSchemas,
@@ -116,6 +129,7 @@ export {
   ArraySchema,
   BaseSchema,
   BinarySchema,
+  BRAND,
   DateSchema,
   FileSchema,
   isRppSchema,
@@ -125,6 +139,7 @@ export {
   SchemaError,
   StringSchema,
   type BinaryCheck,
+  type Branded,
   type FileCheck,
   type InferInput,
   type InferOutput,

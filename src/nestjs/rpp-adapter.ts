@@ -29,6 +29,7 @@ import {
   CT_NONE,
   FLAG_NEEDS_BODY,
   FLAG_NEEDS_HEADERS,
+  FLAG_NEEDS_IP,
   FLAG_NEEDS_PARAMS,
   FLAG_NEEDS_PATH,
   FLAG_NEEDS_QUERY,
@@ -48,6 +49,7 @@ import type {
   RateLimitOptions,
   SecurityHeadersOptions,
   ServerOptions,
+  StaticOptions,
   TypedResponse,
 } from '../server/types.js';
 import type {
@@ -85,6 +87,7 @@ class FastNestRequest implements RppNestRequest {
   body: any;
   rawBody?: Buffer;
   jwt?: Record<string, unknown>;
+  private readonly _ip: string;
   private _cookies?: Record<string, string | undefined>;
   [key: string]: any;
 
@@ -97,6 +100,7 @@ class FastNestRequest implements RppNestRequest {
     body: any,
     rawBody?: Buffer,
     jwt?: Record<string, unknown>,
+    ip = '',
   ) {
     this.method = method;
     this.url = path;
@@ -106,6 +110,7 @@ class FastNestRequest implements RppNestRequest {
     this.query = query;
     this.headers = headers;
     this.body = body;
+    this._ip = ip;
     if (rawBody !== undefined) {
       this.rawBody = rawBody;
     }
@@ -129,10 +134,7 @@ class FastNestRequest implements RppNestRequest {
   }
 
   get ip(): string {
-    const xff = this.headers['x-forwarded-for'];
-    if (!xff) return '127.0.0.1';
-    const commaIdx = xff.indexOf(',');
-    return (commaIdx === -1 ? xff : xff.slice(0, commaIdx)).trim();
+    return this._ip || '127.0.0.1';
   }
 }
 
@@ -282,7 +284,7 @@ const REQUEST_METHOD_MAP: Partial<Record<RequestMethod, HttpMethod>> = {
 };
 
 const BASE_READ_FLAGS =
-  FLAG_NEEDS_PARAMS | FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS | FLAG_NEEDS_PATH;
+  FLAG_NEEDS_PARAMS | FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS | FLAG_NEEDS_PATH | FLAG_NEEDS_IP;
 const BASE_BODY_FLAGS = BASE_READ_FLAGS | FLAG_NEEDS_BODY;
 
 function isThenable(val: unknown): val is Promise<unknown> {
@@ -726,7 +728,17 @@ export class RppAdapter extends AbstractHttpAdapter<
     return request.originalUrl;
   }
 
-  public override useStaticAssets(..._args: any[]): this {
+  public override useStaticAssets(
+    pathOrOptions: string | (StaticOptions & { root: string; prefix?: string }),
+    options?: StaticOptions & { prefix?: string },
+  ): this {
+    if (typeof pathOrOptions === 'string') {
+      const prefix = options?.prefix ?? '/';
+      this.rppInstance.static(prefix, pathOrOptions, options);
+    } else if (pathOrOptions && typeof pathOrOptions === 'object' && pathOrOptions.root) {
+      const { root, prefix = '/', ...rest } = pathOrOptions;
+      this.rppInstance.static(prefix, root, rest);
+    }
     return this;
   }
 
@@ -844,6 +856,7 @@ export class RppAdapter extends AbstractHttpAdapter<
       body,
       rawBody,
       ctx.jwt,
+      ctx.ip,
     );
   }
 
@@ -921,6 +934,7 @@ export class RppAdapter extends AbstractHttpAdapter<
         undefined,
         undefined,
         ctx.jwt,
+        ctx.ip,
       );
       return this.handleError(err, fallbackReq, res);
     }

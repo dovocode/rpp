@@ -22,6 +22,12 @@ jobs:
             artifact: rpp_native.linux-x64-gnu.node
           - os: ubuntu-24.04-arm
             artifact: rpp_native.linux-arm64-gnu.node
+          - os: ubuntu-latest
+            artifact: rpp_native.linux-x64-musl.node
+            musl: true
+          - os: ubuntu-24.04-arm
+            artifact: rpp_native.linux-arm64-musl.node
+            musl: true
           - os: macos-latest
             artifact: rpp_native.darwin-arm64.node
           - os: windows-latest
@@ -29,10 +35,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
+        if: ${{ !matrix.musl }}
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --manifest-path native/Cargo.toml --release && node scripts/copy-native.mjs
+        if: ${{ !matrix.musl }}
+      - if: ${{ !matrix.musl }}
+        run: cargo build --manifest-path native/Cargo.toml --release && node scripts/copy-native.mjs
+      - name: Build Alpine musl native addon
+        if: ${{ matrix.musl }}
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e RUSTFLAGS="-C target-feature=-crt-static" \
+            -e RPP_LIBC=musl \
+            rust:1-alpine \
+            sh -ec "apk add --no-cache musl-dev gcc nodejs && cargo build --manifest-path native/Cargo.toml --release && node scripts/copy-native.mjs && node -e \"require('./native/${{ matrix.artifact }}')\""
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

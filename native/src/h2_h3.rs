@@ -1,13 +1,13 @@
 use crate::http::{
-    handle_http1_connection, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
-    ResponseSink, ServerConfig,
+    handle_http1_connection, DateCache, H2SlotLiveSet, HttpResponse, PendingRequest,
+    RequestDispatcher, ResponseSink, ServerConfig, CT_JSON,
 };
 use crate::middleware::NativeMiddlewareStack;
 use crate::protocol::{
-    dispatch_http_request, finalize_http_response, prepare_http_request_with_sink,
-    PreparedDispatch, ResponseBuildCtx,
+    finalize_http_response, prepare_http_request_with_sink,
+    prepare_http_request_with_sink_and_stream, PreparedDispatch, ResponseBuildCtx,
 };
-use crate::router::AppRouter;
+use crate::router::{method_to_index, AppRouter, FLAG_STREAM_BODY};
 use crate::ws::WsHub;
 use bytes::Bytes;
 use http::header::HeaderValue;
@@ -88,6 +88,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 struct PendingH2Slot {
+    gen: u32,
     respond: h2::server::SendResponse<Bytes>,
     ctx: ResponseBuildCtx,
 }
@@ -114,15 +115,27 @@ fn send_h2_stream_response(
         return;
     };
     tokio::spawn(async move {
-        while let Some(maybe_chunk) = rx.recv().await {
-            let Some(chunk) = maybe_chunk else {
-                break;
-            };
-            if chunk.is_empty() {
-                continue;
-            }
-            if send.send_data(Bytes::from(chunk), false).is_err() {
-                return;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_item = rx.recv() => {
+                    let Some(maybe_chunk) = maybe_item else {
+                        break;
+                    };
+                    let Some(chunk) = maybe_chunk else {
+                        break;
+                    };
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if send.send_data(Bytes::from(chunk), false).is_err() {
+                        return;
+                    }
+                }
+                _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+                    // Client sent RST_STREAM: drop `rx` so active_streams triggers c.signal abort!
+                    return;
+                }
             }
         }
         let _ = send.send_data(Bytes::new(), true);
@@ -146,12 +159,14 @@ fn enqueue_inline_h2_request<D: RequestDispatcher>(
     respond: h2::server::SendResponse<Bytes>,
     ctx: &ConnCtx<D>,
     resp_tx: &mpsc::UnboundedSender<(u32, HttpResponse)>,
+    live_slots: &Arc<H2SlotLiveSet>,
+    next_gen: &mut u32,
     slots: &mut Vec<Option<PendingH2Slot>>,
     free_slots: &mut Vec<u32>,
     in_flight: &mut usize,
     local_pending: &mut Vec<PendingRequest>,
 ) {
-    let mut allocated_slot: Option<u32> = None;
+    let mut allocated_slot: Option<(u32, u32)> = None;
     match prepare_http_request_with_sink(
         parts.method.as_str(),
         &parts.uri,
@@ -170,10 +185,18 @@ fn enqueue_inline_h2_request<D: RequestDispatcher>(
                 slots.push(None);
                 s
             };
-            allocated_slot = Some(slot_idx);
+            *next_gen = next_gen.wrapping_add(1);
+            if *next_gen == 0 {
+                *next_gen = 1;
+            }
+            let gen = *next_gen;
+            live_slots.mark_live(slot_idx, gen);
+            allocated_slot = Some((slot_idx, gen));
             ResponseSink::Channel {
                 slot: slot_idx,
+                gen,
                 tx: resp_tx.clone(),
+                live: Arc::clone(live_slots),
             }
         },
     ) {
@@ -184,8 +207,9 @@ fn enqueue_inline_h2_request<D: RequestDispatcher>(
             send_h2_stream_response(respond, http_resp, stream_rx);
         }
         PreparedDispatch::Pending { pending, ctx: rctx } => {
-            let slot_idx = allocated_slot.expect("slot allocated for pending request");
+            let (slot_idx, gen) = allocated_slot.expect("slot allocated for pending request");
             slots[slot_idx as usize] = Some(PendingH2Slot {
+                gen,
                 respond,
                 ctx: rctx,
             });
@@ -195,12 +219,105 @@ fn enqueue_inline_h2_request<D: RequestDispatcher>(
     }
 }
 
+fn spawn_h2_body_stream_task<D: RequestDispatcher>(
+    task_ctx: Arc<ConnCtx<D>>,
+    parts: http::request::Parts,
+    mut recv_stream: h2::RecvStream,
+    mut respond: h2::server::SendResponse<Bytes>,
+) {
+    tokio::spawn(async move {
+        let (body_tx, body_rx) = mpsc::channel::<Result<Vec<u8>, String>>(16);
+        let mut rx_slot: Option<tokio::sync::oneshot::Receiver<HttpResponse>> = None;
+        match prepare_http_request_with_sink_and_stream(
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            Vec::new(),
+            Some(body_rx),
+            &task_ctx.peer_ip,
+            &task_ctx.router,
+            &task_ctx.middlewares,
+            &task_ctx.date_cache,
+            task_ctx.alt_svc_hv.as_ref(),
+            || {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rx_slot = Some(rx);
+                ResponseSink::Oneshot(tx)
+            },
+        ) {
+            PreparedDispatch::Immediate((http_resp, resp_body)) => {
+                send_h2_response(respond, http_resp, resp_body);
+                return;
+            }
+            PreparedDispatch::ImmediateStream((http_resp, stream_rx)) => {
+                send_h2_stream_response(respond, http_resp, stream_rx);
+                return;
+            }
+            PreparedDispatch::Pending { pending, ctx: rctx } => {
+                task_ctx.dispatcher.enqueue(pending);
+                let mut resp_rx = rx_slot.unwrap();
+                let body_pump = tokio::spawn(async move {
+                    if !recv_stream.is_end_stream() {
+                        while let Some(chunk_res) = recv_stream.data().await {
+                            match chunk_res {
+                                Ok(chunk) => {
+                                    let clen = chunk.len();
+                                    let _ = recv_stream.flow_control().release_capacity(clen);
+                                    if clen > 0 && body_tx.send(Ok(chunk.to_vec())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = body_tx.send(Err(format!("H2 body error: {e}"))).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let response = tokio::select! {
+                    biased;
+                    res = &mut resp_rx => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => HttpResponse::simple_slice(
+                                500,
+                                CT_JSON,
+                                b"{\"error\":\"Internal Server Error\"}",
+                            ),
+                        }
+                    }
+                    _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => {
+                        body_pump.abort();
+                        return;
+                    }
+                };
+                body_pump.abort();
+
+                let (http_resp, resp_body, stream_rx) = finalize_http_response(
+                    response,
+                    &rctx,
+                    &task_ctx.middlewares,
+                    &task_ctx.date_cache,
+                    task_ctx.alt_svc_hv.as_ref(),
+                );
+                if let Some(rx) = stream_rx {
+                    send_h2_stream_response(respond, http_resp, rx);
+                } else {
+                    send_h2_response(respond, http_resp, resp_body);
+                }
+            }
+        }
+    });
+}
+
 fn spawn_h2_body_task<D: RequestDispatcher>(
     task_ctx: Arc<ConnCtx<D>>,
     parts: http::request::Parts,
     mut recv_stream: h2::RecvStream,
     first_chunk: Option<Bytes>,
-    respond: h2::server::SendResponse<Bytes>,
+    mut respond: h2::server::SendResponse<Bytes>,
 ) {
     tokio::spawn(async move {
         let mut body_buf = Vec::new();
@@ -235,7 +352,8 @@ fn spawn_h2_body_task<D: RequestDispatcher>(
             return;
         }
 
-        let (http_resp, resp_body, stream_rx) = dispatch_http_request(
+        let mut rx_slot: Option<tokio::sync::oneshot::Receiver<HttpResponse>> = None;
+        match prepare_http_request_with_sink(
             parts.method.as_str(),
             &parts.uri,
             &parts.headers,
@@ -243,16 +361,52 @@ fn spawn_h2_body_task<D: RequestDispatcher>(
             &task_ctx.peer_ip,
             &task_ctx.router,
             &task_ctx.middlewares,
-            &task_ctx.dispatcher,
             &task_ctx.date_cache,
             task_ctx.alt_svc_hv.as_ref(),
-        )
-        .await;
-
-        if let Some(rx) = stream_rx {
-            send_h2_stream_response(respond, http_resp, rx);
-        } else {
-            send_h2_response(respond, http_resp, resp_body);
+            || {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rx_slot = Some(rx);
+                ResponseSink::Oneshot(tx)
+            },
+        ) {
+            PreparedDispatch::Immediate((http_resp, resp_body)) => {
+                send_h2_response(respond, http_resp, resp_body);
+            }
+            PreparedDispatch::ImmediateStream((http_resp, stream_rx)) => {
+                send_h2_stream_response(respond, http_resp, stream_rx);
+            }
+            PreparedDispatch::Pending { pending, ctx: rctx } => {
+                task_ctx.dispatcher.enqueue(pending);
+                let mut resp_rx = rx_slot.unwrap();
+                let response = tokio::select! {
+                    biased;
+                    res = &mut resp_rx => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => HttpResponse::simple_slice(
+                                500,
+                                CT_JSON,
+                                b"{\"error\":\"Internal Server Error\"}",
+                            ),
+                        }
+                    }
+                    _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => {
+                        return;
+                    }
+                };
+                let (http_resp, resp_body, stream_rx) = finalize_http_response(
+                    response,
+                    &rctx,
+                    &task_ctx.middlewares,
+                    &task_ctx.date_cache,
+                    task_ctx.alt_svc_hv.as_ref(),
+                );
+                if let Some(rx) = stream_rx {
+                    send_h2_stream_response(respond, http_resp, rx);
+                } else {
+                    send_h2_response(respond, http_resp, resp_body);
+                }
+            }
         }
     });
 }
@@ -298,6 +452,8 @@ pub async fn serve_h2_connection<S, D>(
     });
 
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<(u32, HttpResponse)>();
+    let live_slots = H2SlotLiveSet::new();
+    let mut next_gen: u32 = 1;
     let mut slots: Vec<Option<PendingH2Slot>> = Vec::with_capacity(64);
     let mut free_slots: Vec<u32> = Vec::with_capacity(64);
     let mut in_flight: usize = 0;
@@ -328,6 +484,7 @@ pub async fn serve_h2_connection<S, D>(
                         if let Some(slot) =
                             slots.get_mut(slot_idx as usize).and_then(|s| s.take())
                         {
+                            live_slots.mark_dead(slot_idx, slot.gen);
                             free_slots.push(slot_idx);
                             in_flight -= 1;
                             let (resp_head, resp_body, stream_rx) = finalize_http_response(
@@ -356,6 +513,23 @@ pub async fn serve_h2_connection<S, D>(
                             made_progress = true;
                             accepted += 1;
                             let (parts, mut recv_stream) = req.into_parts();
+
+                            if ctx.router.has_stream_body_routes {
+                                if let Some(m_idx) = method_to_index(parts.method.as_str()) {
+                                    if let Some(m) = ctx.router.lookup(m_idx, parts.uri.path()) {
+                                        if (m.entry.flags & FLAG_STREAM_BODY) != 0 {
+                                            spawn_h2_body_stream_task(
+                                                Arc::clone(&ctx),
+                                                parts,
+                                                recv_stream,
+                                                respond,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
                             if recv_stream.is_end_stream() {
                                 enqueue_inline_h2_request(
                                     parts,
@@ -363,6 +537,8 @@ pub async fn serve_h2_connection<S, D>(
                                     respond,
                                     &ctx,
                                     &resp_tx,
+                                    &live_slots,
+                                    &mut next_gen,
                                     &mut slots,
                                     &mut free_slots,
                                     &mut in_flight,
@@ -383,6 +559,8 @@ pub async fn serve_h2_connection<S, D>(
                                                 respond,
                                                 &ctx,
                                                 &resp_tx,
+                                                &live_slots,
+                                                &mut next_gen,
                                                 &mut slots,
                                                 &mut free_slots,
                                                 &mut in_flight,
@@ -397,6 +575,8 @@ pub async fn serve_h2_connection<S, D>(
                                             respond,
                                             &ctx,
                                             &resp_tx,
+                                            &live_slots,
+                                            &mut next_gen,
                                             &mut slots,
                                             &mut free_slots,
                                             &mut in_flight,
@@ -445,6 +625,20 @@ pub async fn serve_h2_connection<S, D>(
             }
 
             if !made_progress {
+                // Poll per-stream RST_STREAM resets on active in-flight H2 streams so `c.signal` aborts immediately!
+                if in_flight > 0 {
+                    for (idx, slot_opt) in slots.iter_mut().enumerate() {
+                        if let Some(slot) = slot_opt.as_mut() {
+                            if let Poll::Ready(_) = slot.respond.poll_reset(cx) {
+                                let gen = slot.gen;
+                                *slot_opt = None;
+                                live_slots.mark_dead(idx as u32, gen);
+                                free_slots.push(idx as u32);
+                                in_flight -= 1;
+                            }
+                        }
+                    }
+                }
                 return Poll::Pending;
             }
         }
