@@ -7,12 +7,12 @@ use crate::router::{
     FLAG_NEEDS_QUERY, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
 };
 use bytes::{Buf, BytesMut};
-use parking_lot::RwLock;
+use std::cell::RefCell;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
 
 pub const CT_TEXT: u8 = 0;
@@ -31,7 +31,7 @@ pub const IN_CT_BINARY: u8 = 5;
 pub const IN_CT_TEXT: u8 = 6;
 
 #[inline]
-fn classify_content_type(val: &[u8]) -> u8 {
+pub(crate) fn classify_content_type(val: &[u8]) -> u8 {
     let s = match std::str::from_utf8(val) {
         Ok(s) => s.split(';').next().unwrap_or("").trim(),
         Err(_) => return IN_CT_NONE,
@@ -61,10 +61,54 @@ fn classify_content_type(val: &[u8]) -> u8 {
     }
 }
 
+/// Compact inline byte buffer (96 bytes inline, zero heap allocation for typical small responses
+/// while keeping `HttpResponse` cache-line friendly).
+pub enum SmallBytes {
+    Empty,
+    Inline { len: u8, buf: [u8; 96] },
+    Heap(Vec<u8>),
+}
+
+impl SmallBytes {
+    #[inline]
+    pub fn from_slice(s: &[u8]) -> Self {
+        if s.is_empty() {
+            Self::Empty
+        } else if s.len() <= 96 {
+            let mut buf = [0u8; 96];
+            buf[..s.len()].copy_from_slice(s);
+            Self::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        if v.is_empty() {
+            Self::Empty
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub content_type: u8,
-    pub body: Vec<u8>,
+    pub body: SmallBytes,
     pub extra_headers: Vec<u8>,
 }
 
@@ -74,7 +118,17 @@ impl HttpResponse {
         Self {
             status,
             content_type,
-            body,
+            body: SmallBytes::from_vec(body),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn simple_slice(status: u16, content_type: u8, body: &[u8]) -> Self {
+        Self {
+            status,
+            content_type,
+            body: SmallBytes::from_slice(body),
             extra_headers: Vec::new(),
         }
     }
@@ -96,19 +150,38 @@ pub struct PendingRequest {
 
 pub trait RequestDispatcher: Send + Sync + 'static {
     fn enqueue(&self, req: PendingRequest);
+    fn enqueue_many(&self, reqs: &mut Vec<PendingRequest>);
+}
+
+thread_local! {
+    static TL_DATE_HEADER: RefCell<(u64, [u8; 37])> = const { RefCell::new((0, [0u8; 37])) };
+}
+
+fn format_date_header_into(secs: u64, dst: &mut [u8; 37]) {
+    let ts = UNIX_EPOCH + Duration::from_secs(secs);
+    let formatted = httpdate::fmt_http_date(ts);
+    // "date: " (6) + RFC 7231 IMF-fixdate (29) + "\r\n" (2) = 37 bytes
+    dst[..6].copy_from_slice(b"date: ");
+    let fb = formatted.as_bytes();
+    let copy_len = fb.len().min(29);
+    dst[6..6 + copy_len].copy_from_slice(&fb[..copy_len]);
+    dst[35] = b'\r';
+    dst[36] = b'\n';
 }
 
 pub struct DateCache {
-    header: RwLock<Vec<u8>>,
+    epoch_secs: AtomicU64,
 }
 
 impl DateCache {
     pub fn new() -> Arc<Self> {
-        let initial = format!("date: {}\r\n", httpdate::fmt_http_date(SystemTime::now())).into_bytes();
-        let cache = Arc::new(Self {
-            header: RwLock::new(initial),
-        });
-        cache
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Arc::new(Self {
+            epoch_secs: AtomicU64::new(now),
+        })
     }
 
     pub fn spawn_updater(cache: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
@@ -117,8 +190,11 @@ impl DateCache {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let next = format!("date: {}\r\n", httpdate::fmt_http_date(SystemTime::now())).into_bytes();
-                        *cache.header.write() = next;
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        cache.epoch_secs.store(now, Ordering::Relaxed);
                     }
                     _ = shutdown.changed() => {
                         if *shutdown.borrow() {
@@ -132,14 +208,29 @@ impl DateCache {
 
     #[inline]
     pub fn write_to(&self, out: &mut Vec<u8>) {
-        let guard = self.header.read();
-        out.extend_from_slice(&guard);
+        let secs = self.epoch_secs.load(Ordering::Relaxed);
+        TL_DATE_HEADER.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != secs {
+                format_date_header_into(secs, &mut guard.1);
+                guard.0 = secs;
+            }
+            out.extend_from_slice(&guard.1);
+        });
+    }
+
+    #[inline]
+    pub fn current_date_value(&self) -> String {
+        let secs = self.epoch_secs.load(Ordering::Relaxed);
+        let ts = UNIX_EPOCH + Duration::from_secs(secs);
+        httpdate::fmt_http_date(ts)
     }
 }
 
 pub struct ServerConfig {
     pub max_body_bytes: usize,
     pub keep_alive_timeout_ms: u64,
+    pub alt_svc_header: Option<Vec<u8>>,
 }
 
 impl Default for ServerConfig {
@@ -147,6 +238,7 @@ impl Default for ServerConfig {
         Self {
             max_body_bytes: 10 * 1024 * 1024, // 10 MB
             keep_alive_timeout_ms: 60_000,
+            alt_svc_header: None,
         }
     }
 }
@@ -196,55 +288,6 @@ pub fn bind_listener(
     Ok((std_listener, local_addr))
 }
 
-pub async fn run_accept_loop<D: RequestDispatcher>(
-    listener: TcpListener,
-    router: Arc<AppRouter>,
-    middlewares: Arc<NativeMiddlewareStack>,
-    dispatcher: Arc<D>,
-    date_cache: Arc<DateCache>,
-    config: Arc<ServerConfig>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    loop {
-        tokio::select! {
-            res = listener.accept() => {
-                match res {
-                    Ok((stream, peer)) => {
-                        let _ = stream.set_nodelay(true);
-                        let peer_ip = peer.ip().to_string();
-                        let router = Arc::clone(&router);
-                        let middlewares = Arc::clone(&middlewares);
-                        let dispatcher = Arc::clone(&dispatcher);
-                        let date_cache = Arc::clone(&date_cache);
-                        let config = Arc::clone(&config);
-                        let conn_shutdown = shutdown.clone();
-                        tokio::spawn(async move {
-                            handle_connection(
-                                stream,
-                                peer_ip,
-                                router,
-                                middlewares,
-                                dispatcher,
-                                date_cache,
-                                config,
-                                conn_shutdown,
-                            ).await;
-                        });
-                    }
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }
-            }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 struct MwReqMeta {
     origin: Option<Vec<u8>>,
@@ -257,8 +300,8 @@ struct MwReqMeta {
     rate_decision: Option<RateLimitDecision>,
 }
 
-async fn handle_connection<D: RequestDispatcher>(
-    mut stream: TcpStream,
+pub async fn handle_http1_connection<S, D>(
+    mut stream: S,
     peer_ip: String,
     router: Arc<AppRouter>,
     middlewares: Arc<NativeMiddlewareStack>,
@@ -266,11 +309,45 @@ async fn handle_connection<D: RequestDispatcher>(
     date_cache: Arc<DateCache>,
     config: Arc<ServerConfig>,
     mut shutdown: watch::Receiver<bool>,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: RequestDispatcher,
+{
     let mut read_buf = BytesMut::with_capacity(8192);
     let mut write_buf = Vec::with_capacity(8192);
+    let mut pipe_reqs: Vec<PendingRequest> = Vec::new();
+    let mut pipe_waiters: Vec<(oneshot::Receiver<HttpResponse>, bool, bool, MwReqMeta)> = Vec::new();
     let timeout = Duration::from_millis(config.keep_alive_timeout_ms);
     let has_native_mw = !middlewares.is_empty();
+    let alt_svc = config.alt_svc_header.as_deref();
+
+    macro_rules! flush_pipelined {
+        () => {
+            if !pipe_reqs.is_empty() {
+                dispatcher.enqueue_many(&mut pipe_reqs);
+                for (rx, p_is_head, p_conn_close, p_meta) in pipe_waiters.drain(..) {
+                    let response = match rx.await {
+                        Ok(r) => r,
+                        Err(_) => HttpResponse::simple_slice(
+                            500,
+                            CT_JSON,
+                            b"{\"error\":\"Internal Server Error\"}",
+                        ),
+                    };
+                    write_response(
+                        &mut write_buf,
+                        &response,
+                        &date_cache,
+                        p_is_head,
+                        p_conn_close,
+                        if has_native_mw { Some(&middlewares) } else { None },
+                        if has_native_mw { Some(&p_meta) } else { None },
+                        alt_svc,
+                    );
+                }
+            }
+        };
+    }
 
     loop {
         // Read bytes if buffer doesn't contain a full request yet
@@ -301,6 +378,9 @@ async fn handle_connection<D: RequestDispatcher>(
         while !read_buf.is_empty() {
             let mut headers_storage = [httparse::EMPTY_HEADER; 64];
             let mut req = httparse::Request::new(&mut headers_storage);
+            // Stack-captured (name_off, name_len, val_off, val_len) avoids a second httparse pass
+            let mut hdr_spans = [(0u32, 0u32, 0u32, 0u32); 64];
+            let mut hdr_count = 0usize;
 
             let buf_base_ptr = read_buf.as_ptr() as usize;
             let (
@@ -321,12 +401,13 @@ async fn handle_connection<D: RequestDispatcher>(
                             None => {
                                 write_response(
                                     &mut write_buf,
-                                    &HttpResponse::simple(400, CT_TEXT, b"Bad Request".to_vec()),
+                                    &HttpResponse::simple_slice(400, CT_TEXT, b"Bad Request"),
                                     &date_cache,
                                     false,
                                     true,
                                     None,
                                     None,
+                                    alt_svc,
                                 );
                                 let _ = stream.write_all(&write_buf).await;
                                 return;
@@ -337,12 +418,13 @@ async fn handle_connection<D: RequestDispatcher>(
                             None => {
                                 write_response(
                                     &mut write_buf,
-                                    &HttpResponse::simple(400, CT_TEXT, b"Bad Request".to_vec()),
+                                    &HttpResponse::simple_slice(400, CT_TEXT, b"Bad Request"),
                                     &date_cache,
                                     false,
                                     true,
                                     None,
                                     None,
+                                    alt_svc,
                                 );
                                 let _ = stream.write_all(&write_buf).await;
                                 return;
@@ -373,6 +455,13 @@ async fn handle_connection<D: RequestDispatcher>(
                             .and_then(|r| r.key_header_name());
 
                         for h in req.headers.iter() {
+                            if hdr_count < 64 {
+                                let n_off = (h.name.as_ptr() as usize - buf_base_ptr) as u32;
+                                let v_off = (h.value.as_ptr() as usize - buf_base_ptr) as u32;
+                                hdr_spans[hdr_count] =
+                                    (n_off, h.name.len() as u32, v_off, h.value.len() as u32);
+                                hdr_count += 1;
+                            }
                             if h.name.eq_ignore_ascii_case("content-length") {
                                 if let Ok(s) = std::str::from_utf8(h.value) {
                                     match s.trim().parse::<usize>() {
@@ -380,16 +469,17 @@ async fn handle_connection<D: RequestDispatcher>(
                                         Err(_) => {
                                             write_response(
                                                 &mut write_buf,
-                                                &HttpResponse::simple(
+                                                &HttpResponse::simple_slice(
                                                     400,
                                                     CT_TEXT,
-                                                    b"Invalid Content-Length".to_vec(),
+                                                    b"Invalid Content-Length",
                                                 ),
                                                 &date_cache,
                                                 false,
                                                 true,
                                                 None,
                                                 None,
+                                                alt_svc,
                                             );
                                             let _ = stream.write_all(&write_buf).await;
                                             return;
@@ -460,16 +550,17 @@ async fn handle_connection<D: RequestDispatcher>(
                         if read_buf.len() > 64 * 1024 {
                             write_response(
                                 &mut write_buf,
-                                &HttpResponse::simple(
+                                &HttpResponse::simple_slice(
                                     431,
                                     CT_TEXT,
-                                    b"Request Header Fields Too Large".to_vec(),
+                                    b"Request Header Fields Too Large",
                                 ),
                                 &date_cache,
                                 false,
                                 true,
                                 None,
                                 None,
+                                alt_svc,
                             );
                             let _ = stream.write_all(&write_buf).await;
                             return;
@@ -480,12 +571,13 @@ async fn handle_connection<D: RequestDispatcher>(
                     Err(_) => {
                         write_response(
                             &mut write_buf,
-                            &HttpResponse::simple(400, CT_TEXT, b"Bad Request".to_vec()),
+                            &HttpResponse::simple_slice(400, CT_TEXT, b"Bad Request"),
                             &date_cache,
                             false,
                             true,
                             None,
                             None,
+                            alt_svc,
                         );
                         let _ = stream.write_all(&write_buf).await;
                         return;
@@ -504,12 +596,13 @@ async fn handle_connection<D: RequestDispatcher>(
                     ChunkedState::TooLarge => {
                         write_response(
                             &mut write_buf,
-                            &HttpResponse::simple(413, CT_TEXT, b"Payload Too Large".to_vec()),
+                            &HttpResponse::simple_slice(413, CT_TEXT, b"Payload Too Large"),
                             &date_cache,
                             false,
                             true,
                             None,
                             None,
+                            alt_svc,
                         );
                         let _ = stream.write_all(&write_buf).await;
                         return;
@@ -517,12 +610,13 @@ async fn handle_connection<D: RequestDispatcher>(
                     ChunkedState::Invalid => {
                         write_response(
                             &mut write_buf,
-                            &HttpResponse::simple(400, CT_TEXT, b"Invalid chunked encoding".to_vec()),
+                            &HttpResponse::simple_slice(400, CT_TEXT, b"Invalid chunked encoding"),
                             &date_cache,
                             false,
                             true,
                             None,
                             None,
+                            alt_svc,
                         );
                         let _ = stream.write_all(&write_buf).await;
                         return;
@@ -532,12 +626,13 @@ async fn handle_connection<D: RequestDispatcher>(
                 if cl > config.max_body_bytes {
                     write_response(
                         &mut write_buf,
-                        &HttpResponse::simple(413, CT_TEXT, b"Payload Too Large".to_vec()),
+                        &HttpResponse::simple_slice(413, CT_TEXT, b"Payload Too Large"),
                         &date_cache,
                         false,
                         true,
                         None,
                         None,
+                        alt_svc,
                     );
                     let _ = stream.write_all(&write_buf).await;
                     return;
@@ -551,18 +646,23 @@ async fn handle_connection<D: RequestDispatcher>(
                 (header_len, None)
             };
 
+            // Flush any previously queued pipelined JS requests before writing an immediate Rust response
+            if method_idx_opt.is_none() {
+                flush_pipelined!();
+            }
             let method_idx = match method_idx_opt {
                 Some(idx) => idx,
                 None => {
                     read_buf.advance(total_consumed);
                     write_response(
                         &mut write_buf,
-                        &HttpResponse::simple(405, CT_TEXT, b"Method Not Allowed".to_vec()),
+                        &HttpResponse::simple_slice(405, CT_TEXT, b"Method Not Allowed"),
                         &date_cache,
                         false,
                         conn_close,
                         if has_native_mw { Some(&middlewares) } else { None },
                         if has_native_mw { Some(&mw_meta) } else { None },
+                        alt_svc,
                     );
                     if conn_close {
                         close_after = true;
@@ -588,6 +688,7 @@ async fn handle_connection<D: RequestDispatcher>(
                 if method_idx == METHOD_OPTIONS {
                     if let Some(ref cors) = middlewares.cors {
                         if mw_meta.origin.is_some() {
+                            flush_pipelined!();
                             read_buf.advance(total_consumed);
                             let mut extra = Vec::with_capacity(256);
                             cors.write_preflight_headers(
@@ -604,7 +705,7 @@ async fn handle_connection<D: RequestDispatcher>(
                             let resp = HttpResponse {
                                 status: 204,
                                 content_type: 4, // CT_NONE
-                                body: Vec::new(),
+                                body: SmallBytes::Empty,
                                 extra_headers: extra,
                             };
                             write_response(
@@ -615,6 +716,7 @@ async fn handle_connection<D: RequestDispatcher>(
                                 conn_close,
                                 None,
                                 None,
+                                alt_svc,
                             );
                             if conn_close {
                                 close_after = true;
@@ -632,19 +734,21 @@ async fn handle_connection<D: RequestDispatcher>(
                     let allowed = dec.allowed;
                     mw_meta.rate_decision = Some(dec);
                     if !allowed {
+                        flush_pipelined!();
                         read_buf.advance(total_consumed);
                         write_response(
                             &mut write_buf,
-                            &HttpResponse::simple(
+                            &HttpResponse::simple_slice(
                                 429,
                                 CT_JSON,
-                                b"{\"error\":\"Too Many Requests\"}".to_vec(),
+                                b"{\"error\":\"Too Many Requests\"}",
                             ),
                             &date_cache,
                             is_head,
                             conn_close,
                             Some(&middlewares),
                             Some(&mw_meta),
+                            alt_svc,
                         );
                         if conn_close {
                             close_after = true;
@@ -665,6 +769,7 @@ async fn handle_connection<D: RequestDispatcher>(
                                 jwt_payload = payload;
                             }
                             Err(reason) => {
+                                flush_pipelined!();
                                 read_buf.advance(total_consumed);
                                 let err_body = format!("{{\"error\":\"{reason}\"}}").into_bytes();
                                 write_response(
@@ -675,6 +780,7 @@ async fn handle_connection<D: RequestDispatcher>(
                                     conn_close,
                                     Some(&middlewares),
                                     Some(&mw_meta),
+                                    alt_svc,
                                 );
                                 if conn_close {
                                     close_after = true;
@@ -691,19 +797,21 @@ async fn handle_connection<D: RequestDispatcher>(
 
             match matched {
                 None if !router.has_custom_not_found && !router.has_global_middleware => {
+                    flush_pipelined!();
                     read_buf.advance(total_consumed);
                     write_response(
                         &mut write_buf,
-                        &HttpResponse::simple(
+                        &HttpResponse::simple_slice(
                             404,
                             CT_JSON,
-                            b"{\"error\":\"Not Found\"}".to_vec(),
+                            b"{\"error\":\"Not Found\"}",
                         ),
                         &date_cache,
                         is_head,
                         conn_close,
                         if has_native_mw { Some(&middlewares) } else { None },
                         if has_native_mw { Some(&mw_meta) } else { None },
+                        alt_svc,
                     );
                 }
                 maybe_match => {
@@ -733,22 +841,20 @@ async fn handle_connection<D: RequestDispatcher>(
                         None
                     };
 
-                    // Extract headers if route/middleware needs them, OR for multipart/form-data (which needs boundary)
+                    // Pack headers from stack-captured spans (single httparse pass!)
                     let needs_headers = (flags & FLAG_NEEDS_HEADERS) != 0
                         || (in_ct == IN_CT_MULTIPART && (flags & FLAG_NEEDS_BODY) != 0);
-                    let packed_headers = if needs_headers {
+                    let packed_headers = if needs_headers && hdr_count > 0 {
                         let mut hdrs_buf = Vec::with_capacity(256);
-                        let mut tmp_hdrs = [httparse::EMPTY_HEADER; 64];
-                        let mut tmp_req = httparse::Request::new(&mut tmp_hdrs);
-                        if tmp_req.parse(&read_buf[..header_len]).is_ok() {
-                            for h in tmp_req.headers.iter() {
-                                for &b in h.name.as_bytes() {
-                                    hdrs_buf.push(b.to_ascii_lowercase());
-                                }
-                                hdrs_buf.push(0);
-                                hdrs_buf.extend_from_slice(h.value);
-                                hdrs_buf.push(0);
+                        for &(n_off, n_len, v_off, v_len) in &hdr_spans[..hdr_count] {
+                            let name_slice = &read_buf[n_off as usize..(n_off + n_len) as usize];
+                            let val_slice = &read_buf[v_off as usize..(v_off + v_len) as usize];
+                            for &b in name_slice {
+                                hdrs_buf.push(b.to_ascii_lowercase());
                             }
+                            hdrs_buf.push(0);
+                            hdrs_buf.extend_from_slice(val_slice);
+                            hdrs_buf.push(0);
                         }
                         Some(hdrs_buf)
                     } else {
@@ -784,6 +890,7 @@ async fn handle_connection<D: RequestDispatcher>(
                                     body_validated = true;
                                 }
                                 Err(err_json) => {
+                                    flush_pipelined!();
                                     write_response(
                                         &mut write_buf,
                                         &HttpResponse::simple(400, CT_JSON, err_json),
@@ -792,6 +899,7 @@ async fn handle_connection<D: RequestDispatcher>(
                                         conn_close,
                                         if has_native_mw { Some(&middlewares) } else { None },
                                         if has_native_mw { Some(&mw_meta) } else { None },
+                                        alt_svc,
                                     );
                                     if conn_close {
                                         close_after = true;
@@ -818,34 +926,49 @@ async fn handle_connection<D: RequestDispatcher>(
                         resp_tx,
                     };
 
-                    dispatcher.enqueue(pending);
+                    if !read_buf.is_empty() && !conn_close && pipe_reqs.len() < 63 {
+                        // Pipelined HTTP/1.1 request: batch with subsequent requests in read_buf!
+                        pipe_reqs.push(pending);
+                        pipe_waiters.push((resp_rx, is_head, conn_close, mw_meta));
+                    } else if !pipe_reqs.is_empty() {
+                        pipe_reqs.push(pending);
+                        pipe_waiters.push((resp_rx, is_head, conn_close, mw_meta));
+                        flush_pipelined!();
+                    } else {
+                        // Non-pipelined fast path: zero Vec overhead
+                        dispatcher.enqueue(pending);
 
-                    let response = match resp_rx.await {
-                        Ok(r) => r,
-                        Err(_) => HttpResponse::simple(
-                            500,
-                            CT_JSON,
-                            b"{\"error\":\"Internal Server Error\"}".to_vec(),
-                        ),
-                    };
+                        let response = match resp_rx.await {
+                            Ok(r) => r,
+                            Err(_) => HttpResponse::simple_slice(
+                                500,
+                                CT_JSON,
+                                b"{\"error\":\"Internal Server Error\"}",
+                            ),
+                        };
 
-                    write_response(
-                        &mut write_buf,
-                        &response,
-                        &date_cache,
-                        is_head,
-                        conn_close,
-                        if has_native_mw { Some(&middlewares) } else { None },
-                        if has_native_mw { Some(&mw_meta) } else { None },
-                    );
+                        write_response(
+                            &mut write_buf,
+                            &response,
+                            &date_cache,
+                            is_head,
+                            conn_close,
+                            if has_native_mw { Some(&middlewares) } else { None },
+                            if has_native_mw { Some(&mw_meta) } else { None },
+                            alt_svc,
+                        );
+                    }
                 }
             }
 
             if conn_close {
+                flush_pipelined!();
                 close_after = true;
                 break;
             }
         }
+
+        flush_pipelined!();
 
         if !write_buf.is_empty() {
             if stream.write_all(&write_buf).await.is_err() {
@@ -964,8 +1087,10 @@ fn write_response(
     conn_close: bool,
     middlewares: Option<&NativeMiddlewareStack>,
     mw_meta: Option<&MwReqMeta>,
+    alt_svc_header: Option<&[u8]>,
 ) {
     let body_allowed = !is_head && resp.status != 204 && resp.status != 304;
+    let resp_body = resp.body.as_slice();
 
     // Optional native Rust gzip/deflate compression on Tokio worker thread
     let mut compressed_body: Option<Vec<u8>> = None;
@@ -975,8 +1100,8 @@ fn write_response(
         if let (Some(mws), Some(meta)) = (middlewares, mw_meta) {
             if meta.accept_enc != ENC_NONE {
                 if let Some(ref comp) = mws.compression {
-                    if let Some(encoded) = comp.compress(meta.accept_enc, &resp.body) {
-                        if encoded.len() < resp.body.len() {
+                    if let Some(encoded) = comp.compress(meta.accept_enc, resp_body) {
+                        if encoded.len() < resp_body.len() {
                             compressed_body = Some(encoded);
                             content_enc_hdr = match meta.accept_enc {
                                 ENC_GZIP => Some(b"content-encoding: gzip\r\nvary: accept-encoding\r\n"),
@@ -990,7 +1115,7 @@ fn write_response(
         }
     }
 
-    let final_body: &[u8] = compressed_body.as_deref().unwrap_or(&resp.body);
+    let final_body: &[u8] = compressed_body.as_deref().unwrap_or(resp_body);
 
     if let Some(line) = status_line(resp.status) {
         out.extend_from_slice(line);
@@ -1014,6 +1139,10 @@ fn write_response(
 
     if let Some(enc_hdr) = content_enc_hdr {
         out.extend_from_slice(enc_hdr);
+    }
+
+    if let Some(alt_svc) = alt_svc_header {
+        out.extend_from_slice(alt_svc);
     }
 
     if resp.status != 204 && resp.status != 304 {
@@ -1045,8 +1174,9 @@ fn write_response(
         }
     }
 
-    if !resp.extra_headers.is_empty() {
-        out.extend_from_slice(&resp.extra_headers);
+    let extra_hdrs = resp.extra_headers.as_slice();
+    if !extra_hdrs.is_empty() {
+        out.extend_from_slice(extra_hdrs);
     }
 
     out.extend_from_slice(b"\r\n");

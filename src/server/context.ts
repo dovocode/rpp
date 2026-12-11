@@ -48,13 +48,13 @@ export class RppContext<
   implements Context<TParams, TQuery, THeaders, TBody, TResponse>, TypedResponse<TResponse>
 {
   readonly [RESPONSE_BRAND] = true as const;
-  readonly params: TParams;
-  readonly query: TQuery;
-  readonly headers: THeaders;
-  readonly body: TBody;
-  readonly method: HttpMethod;
-  readonly path: string;
-  readonly jwt: Record<string, unknown> | undefined;
+  params: TParams;
+  query: TQuery;
+  headers: THeaders;
+  body: TBody;
+  method: HttpMethod;
+  path: string;
+  jwt: Record<string, unknown> | undefined;
 
   private _cookiesCache: Record<string, string | undefined> | undefined;
 
@@ -84,6 +84,35 @@ export class RppContext<
     this.body = body;
     this._status = defaultStatus;
     this.jwt = jwtClaims;
+  }
+
+  /** Re-initializes a pooled context for synchronous handlers to avoid per-request allocations. */
+  _reset(
+    method: HttpMethod,
+    path: string,
+    params: TParams,
+    query: TQuery,
+    headers: THeaders,
+    body: TBody,
+    defaultStatus: number,
+    jwtClaims: Record<string, unknown> | undefined,
+  ): this {
+    this.method = method;
+    this.path = path;
+    this.params = params;
+    this.query = query;
+    this.headers = headers;
+    this.body = body;
+    this.jwt = jwtClaims;
+    this._cookiesCache = undefined;
+    this._status = defaultStatus;
+    this._ct = CT_TEXT;
+    this._body = null;
+    this._jsonData = undefined;
+    this._extraHeaders = '';
+    this._hasCustomContentType = false;
+    this._responded = false;
+    return this;
   }
 
   get cookies(): Record<string, string | undefined> {

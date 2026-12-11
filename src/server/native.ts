@@ -37,6 +37,16 @@ export const NOT_FOUND_ROUTE_ID = 0xffffffff;
 export interface NativeListenInfo {
   host: string;
   port: number;
+  tls: boolean;
+  http2: boolean;
+  http3: boolean;
+  certPem?: string | null;
+}
+
+export interface NativeH3Response {
+  status: number;
+  headers: string[][];
+  body: Buffer;
 }
 
 export interface NativeJwtInstance {
@@ -76,6 +86,7 @@ export interface NativeServerInstance {
     resBytes: Buffer,
     batchCallback: (count: number) => void,
     reusePort?: boolean | null,
+    protocolConfigJson?: string | null,
   ): NativeListenInfo;
   respondAsync(
     reqId: number,
@@ -111,6 +122,13 @@ export interface NativeBinding {
   ): string;
   signCookie(value: string, secret: string): string;
   verifyCookie(signed: string, secret: string): string | null;
+  h3Request(
+    url: string,
+    method?: string | null,
+    headersJson?: string | null,
+    body?: Buffer | null,
+    caPem?: string | null,
+  ): Promise<NativeH3Response>;
 }
 
 let cachedBinding: NativeBinding | undefined;

@@ -56,7 +56,10 @@ import {
   type CorsMiddlewareOptions,
   type ErrorHandler,
   type ExtractPathParams,
+  type Http3RequestOptions,
+  type Http3Response,
   type HttpMethod,
+  type HttpProtocol,
   type InferSchemaInputOr,
   type InferSchemaOr,
   type JwtMiddlewareOptions,
@@ -1218,6 +1221,98 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       resMeta[rbase + 5] = hdrLen;
     };
 
+    const writeSerializedSync = (
+      slotIdx: number,
+      reqId: number,
+      result: unknown,
+      ctx: RppContext | null,
+      stringify: ((v: any) => string) | null,
+      defaultStatus = 200,
+    ): void => {
+      if (typeof result === 'string') {
+        writeSyncSlot(
+          slotIdx,
+          reqId,
+          ctx !== null ? ctx._status : defaultStatus,
+          ctx !== null && ctx._hasCustomContentType ? CT_NONE : CT_TEXT,
+          result,
+          ctx !== null ? ctx._extraHeaders : '',
+        );
+        return;
+      }
+      if (result instanceof Uint8Array) {
+        writeSyncSlot(
+          slotIdx,
+          reqId,
+          ctx !== null ? ctx._status : defaultStatus,
+          ctx !== null && ctx._hasCustomContentType ? CT_NONE : CT_OCTET,
+          result,
+          ctx !== null ? ctx._extraHeaders : '',
+        );
+        return;
+      }
+      if (isTypedResponse(result)) {
+        const hasCustomCt = result instanceof RppContext && result._hasCustomContentType;
+        if (result._ct === CT_JSON && result._body === null) {
+          const serialized = stringify
+            ? stringify(result._jsonData)
+            : JSON.stringify(result._jsonData);
+          writeSyncSlot(
+            slotIdx,
+            reqId,
+            result._status,
+            hasCustomCt ? CT_NONE : CT_JSON,
+            serialized ?? 'null',
+            result._extraHeaders,
+          );
+          return;
+        }
+        writeSyncSlot(
+          slotIdx,
+          reqId,
+          result._status,
+          hasCustomCt ? CT_NONE : result._ct,
+          result._body ?? '',
+          result._extraHeaders,
+        );
+        return;
+      }
+      if (result === undefined && ctx !== null && ctx._responded) {
+        if (ctx._ct === CT_JSON && ctx._body === null) {
+          const serialized = stringify
+            ? stringify(ctx._jsonData)
+            : JSON.stringify(ctx._jsonData);
+          writeSyncSlot(
+            slotIdx,
+            reqId,
+            ctx._status,
+            ctx._hasCustomContentType ? CT_NONE : CT_JSON,
+            serialized ?? 'null',
+            ctx._extraHeaders,
+          );
+          return;
+        }
+        writeSyncSlot(
+          slotIdx,
+          reqId,
+          ctx._status,
+          ctx._hasCustomContentType ? CT_NONE : ctx._ct,
+          ctx._body ?? '',
+          ctx._extraHeaders,
+        );
+        return;
+      }
+      const serialized = stringify ? stringify(result) : JSON.stringify(result);
+      writeSyncSlot(
+        slotIdx,
+        reqId,
+        ctx !== null ? ctx._status : defaultStatus,
+        ctx !== null && ctx._hasCustomContentType ? CT_NONE : CT_JSON,
+        serialized ?? 'null',
+        ctx !== null ? ctx._extraHeaders : '',
+      );
+    };
+
     const serializeResult = (
       result: unknown,
       ctx: RppContext | null,
@@ -1419,6 +1514,17 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       return dispatch(0);
     };
 
+    let pooledCtx: RppContext | null = new RppContext(
+      'GET',
+      '/',
+      EMPTY_OBJ,
+      EMPTY_OBJ,
+      EMPTY_OBJ,
+      undefined,
+      200,
+      undefined,
+    );
+
     const batchCallback = (count: number): void => {
       resByteCursor = 0;
 
@@ -1523,8 +1629,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
               );
               continue;
             }
-            const out = serializeResult(result, null, route.stringify, route.defaultStatus);
-            writeSyncSlot(i, reqId, out.status, out.ct, out.body, out.extraHeaders);
+            writeSerializedSync(i, reqId, result, null, route.stringify, route.defaultStatus);
           } catch (err) {
             handleRouteErrorSync(
               i,
@@ -1871,23 +1976,52 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
           }
         }
 
-        // Execute route handler
-        const ctx = new RppContext(
-          method,
-          path,
-          params,
-          query,
-          headers,
-          body,
-          route.defaultStatus,
-          jwtClaims,
-        );
+        // Execute route handler (reuse pooled RppContext on sync non-middleware hot path)
+        let ctx: RppContext;
+        if (!hasMiddleware) {
+          if (pooledCtx !== null) {
+            ctx = pooledCtx._reset(
+              method,
+              path,
+              params,
+              query,
+              headers,
+              body,
+              route.defaultStatus,
+              jwtClaims,
+            );
+          } else {
+            ctx = new RppContext(
+              method,
+              path,
+              params,
+              query,
+              headers,
+              body,
+              route.defaultStatus,
+              jwtClaims,
+            );
+            pooledCtx = ctx;
+          }
+        } else {
+          ctx = new RppContext(
+            method,
+            path,
+            params,
+            query,
+            headers,
+            body,
+            route.defaultStatus,
+            jwtClaims,
+          );
+        }
         try {
           const result = hasMiddleware
             ? runWithMiddleware(ctx, route.handler)
             : route.handler(ctx);
 
           if (typeof FormData !== 'undefined' && result instanceof FormData) {
+            if (ctx === pooledCtx) pooledCtx = null;
             resMeta[i * RES_META_STRIDE] = 0;
             serializeMultipartFormData(result).then(
               ({ body: mpBody, contentType }) => {
@@ -1903,6 +2037,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
               (err) => handleRouteErrorAsync(reqId, err, ctx),
             );
           } else if (isThenable(result)) {
+            if (ctx === pooledCtx) pooledCtx = null;
             resMeta[i * RES_META_STRIDE] = 0;
             result.then(
               (resolved) => {
@@ -1927,14 +2062,37 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
               (err) => handleRouteErrorAsync(reqId, err, ctx),
             );
           } else {
-            const out = serializeResult(result, ctx, route.stringify, route.defaultStatus);
-            writeSyncSlot(i, reqId, out.status, out.ct, out.body, out.extraHeaders);
+            writeSerializedSync(i, reqId, result, ctx, route.stringify, route.defaultStatus);
           }
         } catch (err) {
+          if (ctx === pooledCtx) pooledCtx = null;
           handleRouteErrorSync(i, reqId, err, ctx);
         }
       }
     };
+
+    const tlsOpts = listenOpts?.tls ?? this.options.tls;
+    const http2Opt = listenOpts?.http2 ?? this.options.http2;
+    const http3Opt = listenOpts?.http3 ?? this.options.http3 ?? false;
+    const altSvcMaxAge = listenOpts?.altSvcMaxAge ?? this.options.altSvcMaxAge;
+
+    let protocolConfigJson: string | null = null;
+    if (tlsOpts || http2Opt !== undefined || http3Opt) {
+      const toPemStr = (v: string | Uint8Array | undefined): string | undefined => {
+        if (v === undefined) return undefined;
+        return typeof v === 'string' ? v : Buffer.from(v).toString('utf8');
+      };
+      protocolConfigJson = JSON.stringify({
+        tls: Boolean(tlsOpts),
+        cert: toPemStr(tlsOpts?.cert),
+        key: toPemStr(tlsOpts?.key),
+        self_signed: tlsOpts?.selfSigned === true,
+        hostnames: tlsOpts?.hostnames ? [...tlsOpts.hostnames] : [],
+        http2: http2Opt,
+        http3: http3Opt,
+        alt_svc_max_age: altSvcMaxAge,
+      });
+    }
 
     const listenInfo = native.start(
       host,
@@ -1946,6 +2104,7 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       resBytesBuf,
       batchCallback,
       reusePort,
+      protocolConfigJson,
     );
 
     this.nativeServer = native;
@@ -1998,13 +2157,24 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       this.clusterWorkers = startedWorkers;
     }
 
-    return {
+    const protocols: HttpProtocol[] = ['http/1.1'];
+    if (listenInfo.http2) protocols.push(listenInfo.tls ? 'h2' : 'h2c');
+    if (listenInfo.http3) protocols.push('h3');
+
+    const scheme = listenInfo.tls ? 'https' : 'http';
+    const addr: ListenAddress = {
       host: listenInfo.host,
       port: listenInfo.port,
-      url: `http://${listenInfo.host}:${listenInfo.port}`,
+      url: `${scheme}://${listenInfo.host}:${listenInfo.port}`,
       workers: targetWorkers,
       reusePort,
+      tls: listenInfo.tls,
+      http2: listenInfo.http2,
+      http3: listenInfo.http3,
+      protocols,
+      ...(listenInfo.certPem ? { certPem: listenInfo.certPem } : {}),
     };
+    return addr;
   }
 
   async close(): Promise<void> {
@@ -2037,3 +2207,47 @@ export function createServer(options?: ServerOptions): Rpp {
 export const rpp: RppFactory = Object.assign(createServer, {
   cluster: serveCluster,
 });
+
+/**
+ * Performs a native Rust HTTP/3 (QUIC over UDP) request from Node.js, Bun, or Deno.
+ */
+export async function fetchHttp3(
+  url: string,
+  options: Http3RequestOptions = {},
+): Promise<Http3Response> {
+  const binding = loadNativeBinding();
+  const headersJson = options.headers
+    ? JSON.stringify(Object.entries(options.headers))
+    : null;
+  const bodyBuf =
+    options.body === undefined
+      ? null
+      : typeof options.body === 'string'
+        ? Buffer.from(options.body, 'utf8')
+        : Buffer.from(options.body);
+  const caPem =
+    options.ca === undefined
+      ? null
+      : typeof options.ca === 'string'
+        ? options.ca
+        : Buffer.from(options.ca).toString('utf8');
+
+  const raw = await binding.h3Request(url, options.method ?? 'GET', headersJson, bodyBuf, caPem);
+  const headers: Record<string, string> = {};
+  for (const pair of raw.headers) {
+    const k = pair[0]?.toLowerCase();
+    const v = pair[1] ?? '';
+    if (k) {
+      headers[k] = k in headers ? `${headers[k]}, ${v}` : v;
+    }
+  }
+  const body = new Uint8Array(raw.body.buffer, raw.body.byteOffset, raw.body.byteLength);
+  return {
+    status: raw.status,
+    ok: raw.status >= 200 && raw.status < 300,
+    headers,
+    body,
+    text: () => Buffer.from(body).toString('utf8'),
+    json: <T = unknown>() => JSON.parse(Buffer.from(body).toString('utf8')) as T,
+  };
+}

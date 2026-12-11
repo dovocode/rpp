@@ -4,8 +4,8 @@ Type-safe HTTP server for Node.js, Bun, and Deno powered by a Rust native HTTP/1
 
 ## Features
 
-- **Rust native HTTP/1.1 engine (`native/`)**: Multi-threaded Tokio I/O, zero-copy `httparse` parsing, dual `matchit` radix-tree + zero-alloc constrained router with 96-byte inline stack-packed parameters, cached RFC 7231 `Date` headers, keep-alive, chunked transfer encoding, and HTTP/1.1 pipelining.
-- **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are packed into pinned shared memory buffers and dispatched into V8 in a single N-API call per batch, with synchronous fast-path responses, JIT fixed-shape param factories, and full async `Promise` support.
+- **Rust native HTTP/1.1, HTTP/2 & HTTP/3 engine (`native/`)**: Multi-threaded Tokio I/O (`rustls` + `h2` + `quinn`/`h3`), zero-copy `httparse` parsing, batched HTTP/1.1 pipelining (`enqueue_many`), dual `matchit` radix-tree + zero-alloc constrained router with 96-byte inline stack-packed parameters, thread-local RFC 7231 `Date` headers, TLS ALPN (`h2` + `http/1.1`), cleartext `h2c`, QUIC UDP HTTP/3 (`h3` + `Alt-Svc`), keep-alive, and chunked transfer encoding.
+- **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are swapped in O(1) into pinned shared memory buffers and dispatched into V8 in a single lock-free N-API call per batch, with 96-byte inline zero-alloc responses, pooled synchronous contexts, JIT fixed-shape param factories, and full async `Promise` support.
 - **Standard Schema v1 (`@standard-schema/spec`)**: Pass `rpp/schema`, Zod, Valibot, ArkType, or any Standard Schema v1 validator (sync or async) for `params`, `query`, `headers`, `body`, and `response`.
 - **Benchmaxxed schema library (`rpp/schema`)**: Zod-like immutable API (`s.object`, `s.string`, `s.number`, `s.enum`, `s.array`, `s.tuple`, `s.record`, `s.union`, `s.discriminatedUnion`, `s.coerce.*`, `.optional()`, `.nullable()`, `.default()`, `.transform()`, `.refine()`) that JIT-compiles validators, error collectors, and fast JSON serializers (`stringify`) AND exports a declarative IR for native Rust body pre-validation.
 - **End-to-end TypeScript inference**: Automatic path parameter extraction for multi-param, optional, regex-constrained, affix, and wildcard routes (`/orgs/:orgId/repos/:repoId`, `/archive/:year/:month?`, `/users/:id{[0-9]+}`, `/files/:name.json`, `/docs/*slug?`, `/assets/*`), schema-inferred handler contexts, compile-time response type checking, and a typed RPC client (`createClient<typeof app>`).
@@ -81,6 +81,35 @@ const client = createClient<typeof app>(url);
 await client.get('/archive/:year/:month?', { params: { year: '2026' } });   // month is optional
 await client.get('/docs/*slug?');                                           // options omitted when all params optional
 await client.get('/assets/*', { params: { '*': 'img/logo.png' } });
+```
+
+### HTTP/2 (`h2` & `h2c`) and HTTP/3 (QUIC)
+
+Run HTTP/1.1, HTTP/2 (TLS ALPN `h2` or cleartext `h2c`), and HTTP/3 (QUIC over UDP + automatic `Alt-Svc` advertisement) natively in Rust on the exact same port — with all Rust core middlewares (CORS, Helmet, rate limit, JWT, gzip) and native JSON validation shared across every protocol:
+
+```ts
+import { fetchHttp3, rpp } from '@dovocode/rpp';
+
+// 1. HTTPS + HTTP/1.1 + HTTP/2 (ALPN h2) + HTTP/3 (QUIC UDP) on the same port
+const app = rpp({
+  tls: { cert: './cert.pem', key: './key.pem' }, // or { selfSigned: true } for local dev
+  http2: true,
+  http3: true,
+})
+  .helmet()
+  .get('/ping', () => 'pong');
+
+const server = await app.listen(3443);
+// server.url       -> 'https://127.0.0.1:3443'
+// server.protocols -> ['http/1.1', 'h2', 'h3']
+
+// Built-in native Rust HTTP/3 client (works in Node, Bun, and Deno)
+const res = await fetchHttp3(`${server.url}/ping`, { ca: server.certPem });
+console.log(res.status, res.text()); // 200 'pong'
+
+// 2. Cleartext HTTP/2 (h2c) + HTTP/1.1 on the same plain TCP port (no TLS certs needed)
+const h2cApp = rpp({ http2: true }).get('/ping', () => 'pong');
+await h2cApp.listen(3000);
 ```
 
 ### Multi-Threading & JS Worker Clustering (`SO_REUSEPORT`)
@@ -259,6 +288,20 @@ Multi-param, wildcard catch-all, inline regex-constrained, and optional-param ro
 | **`@dovocode/rpp` (Deno 2.9.9)** | **482,045 req/s** (p50 129µs) | **509,087 req/s** (p50 122µs) | **474,687 req/s** (p50 130µs) | **509,186 req/s** (p50 121µs) |
 | `Hono v4` (Deno 2.9.9) | 123,726 req/s (3.9x slower) | 126,103 req/s (4.0x slower) | 123,178 req/s (3.9x slower) | 133,168 req/s (3.8x slower) |
 
+### HTTP/1.1 Pipelining, HTTP/2 (`h2c` + TLS `h2`) & HTTP/3 (QUIC) (`pnpm run bench:protocols`)
+
+Measured with `rpp-loadgen` (0 errors, single server process on Node v24):
+
+| Protocol / Server | `GET /ping` | `GET /orgs/.../issues/:id` (3 params) | `POST /users` (validated JSON) |
+|---|---:|---:|---:|
+| **`@dovocode/rpp` HTTP/1.1 pipelined (64×16)** | **6,046,808 req/s** (p50 156µs) | **1,692,260 req/s** (p50 606µs) | **654,194 req/s** (p50 1.56ms) |
+| **`@dovocode/rpp` HTTP/2 TLS `h2` (8×32 streams)** | **669,857 req/s** (p50 372µs) | **630,972 req/s** (p50 398µs) | **410,890 req/s** (p50 617µs) |
+| **`@dovocode/rpp` HTTP/1.1 (64 conns)** | **663,918 req/s** (p50 92µs) | **589,908 req/s** (p50 100µs) | **407,843 req/s** (p50 150µs) |
+| **`@dovocode/rpp` HTTP/2 `h2c` (8×32 streams)** | **658,319 req/s** (p50 368µs) | **607,106 req/s** (p50 404µs) | **426,983 req/s** (p50 595µs) |
+| **`@dovocode/rpp` HTTP/3 QUIC `h3` (8×32 streams)** | **292,903 req/s** (p50 852µs) | **308,082 req/s** (p50 812µs) | **273,646 req/s** (p50 916µs) |
+| `Fastify v5` HTTP/1.1 pipelined (64×16) | 128,747 req/s (**47.0x** slower) | 121,332 req/s (**13.9x** slower) | 71,633 req/s (**9.1x** slower) |
+| `Fastify v5` HTTP/2 `h2c` (8×32 streams) | 79,379 req/s (**8.3x** slower) | 78,815 req/s (**7.7x** slower) | 58,283 req/s (**7.3x** slower) |
+
 ### Multi-Threaded Rust I/O & JS Cluster Scaling (`pnpm run bench:cluster`)
 
 Measured at 128 keep-alive connections (0 errors) comparing Rust Tokio I/O thread counts on a single JS thread and opt-in `SO_REUSEPORT` JS worker clusters across Node v24, Bun 1.4.5, and Deno 2.9.9:
@@ -337,6 +380,7 @@ pnpm run bench:http      # Run standalone Node HTTP server benchmarks
 pnpm run bench:http-full # Run middleware stack, JWT, cookies, gzip, TOML & concurrency benchmarks
 pnpm run bench:routing   # Run dynamic & wildcard routing benchmarks (Node, Bun, Deno)
 pnpm run bench:cluster   # Run Rust I/O thread & JS worker cluster scaling benchmarks
+pnpm run bench:protocols # Run HTTP/1.1 pipelined, HTTP/2 (h2c + h2), and HTTP/3 (QUIC) benchmarks
 pnpm run bench:bun-deno  # Run head-to-head Bun & Deno router benchmarks
 pnpm run bench:nestjs    # Run NestJS v12 HTTP adapter benchmarks
 ```

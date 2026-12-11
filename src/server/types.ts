@@ -315,6 +315,19 @@ export type NotFoundHandler = (
   c: Context<Record<string, never>, Record<string, string | undefined>, Record<string, string | undefined>, unknown, unknown>,
 ) => TypedResponse<any> | string | Promise<TypedResponse<any> | string>;
 
+export interface TlsOptions {
+  /** PEM certificate chain string, Buffer/Uint8Array, or path to a `.pem` file. */
+  readonly cert?: string | Uint8Array;
+  /** PEM private key string, Buffer/Uint8Array, or path to a `.pem` file. */
+  readonly key?: string | Uint8Array;
+  /** Generate an ephemeral self-signed certificate (`localhost`, `127.0.0.1`, `::1`) for local dev/testing. */
+  readonly selfSigned?: boolean;
+  /** Extra SAN hostnames included when `selfSigned: true`. */
+  readonly hostnames?: readonly string[];
+}
+
+export type HttpProtocol = 'http/1.1' | 'h2' | 'h2c' | 'h3';
+
 export interface ServerOptions {
   /** Max allowed HTTP request body size in bytes. Defaults to 10 MB. */
   maxBodyBytes?: number;
@@ -326,6 +339,18 @@ export interface ServerOptions {
   reusePort?: boolean;
   /** Enable native Rust JSON body pre-validation for rpp schemas. Defaults to true. */
   nativeValidation?: boolean;
+  /** TLS configuration for HTTPS (enables HTTP/2 ALPN by default; required for HTTP/3). */
+  tls?: TlsOptions;
+  /**
+   * Enable HTTP/2.
+   * - With `tls`: defaults to `true` (negotiated via TLS ALPN `h2` alongside `http/1.1`).
+   * - Without `tls`: defaults to `false`; set `true` to enable cleartext HTTP/2 (`h2c` prior knowledge) on the same TCP port as HTTP/1.1.
+   */
+  http2?: boolean;
+  /** Enable native Rust HTTP/3 (QUIC over UDP on the same port + `Alt-Svc` advertisement). Requires `tls`. */
+  http3?: boolean;
+  /** `Alt-Svc` header `ma=` lifetime in seconds when HTTP/3 is enabled. Defaults to 86400. */
+  altSvcMaxAge?: number;
 }
 
 export interface ListenOptions {
@@ -342,6 +367,14 @@ export interface ListenOptions {
   workerEntry?: string | URL;
   /** Startup timeout per JS worker thread in milliseconds. Defaults to 30000. */
   startupTimeoutMs?: number;
+  /** Override TLS configuration at listen time. */
+  tls?: TlsOptions;
+  /** Override HTTP/2 setting at listen time. */
+  http2?: boolean;
+  /** Override HTTP/3 (QUIC) setting at listen time (requires `tls`). */
+  http3?: boolean;
+  /** Override `Alt-Svc` `ma=` seconds when HTTP/3 is enabled. */
+  altSvcMaxAge?: number;
 }
 
 export interface ListenAddress {
@@ -352,6 +385,33 @@ export interface ListenAddress {
   workers: number;
   /** Whether `SO_REUSEPORT` was enabled on the listening socket. */
   reusePort: boolean;
+  /** Whether TLS (HTTPS) is enabled. */
+  tls: boolean;
+  /** Whether HTTP/2 (`h2` over TLS or `h2c` cleartext) is enabled. */
+  http2: boolean;
+  /** Whether HTTP/3 (QUIC over UDP) is enabled on this port. */
+  http3: boolean;
+  /** Active protocols negotiated on this listener. */
+  protocols: readonly HttpProtocol[];
+  /** Generated PEM certificate when `tls: { selfSigned: true }` is used. */
+  certPem?: string;
+}
+
+export interface Http3RequestOptions {
+  readonly method?: HttpMethod | string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string | Uint8Array;
+  /** PEM CA certificate to trust (e.g. `server.certPem` for self-signed dev servers). */
+  readonly ca?: string | Uint8Array;
+}
+
+export interface Http3Response {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly headers: Record<string, string>;
+  readonly body: Uint8Array;
+  text(): string;
+  json<T = unknown>(): T;
 }
 
 export interface ClusterOptions {

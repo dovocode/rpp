@@ -1,12 +1,16 @@
+mod h2_h3;
 mod http;
 mod jwt;
 mod middleware;
+mod protocol;
 mod router;
+mod tls;
 mod validator;
 
+use crate::h2_h3::{bind_udp_socket, run_h3_server, run_tcp_server};
 use crate::http::{
-    bind_listener, run_accept_loop, DateCache, HttpResponse, PendingRequest, RequestDispatcher,
-    ServerConfig, CT_JSON,
+    bind_listener, DateCache, HttpResponse, PendingRequest, RequestDispatcher, ServerConfig,
+    SmallBytes, CT_JSON,
 };
 use crate::jwt::{sign_cookie_value, verify_cookie_value, JwtAlg, JwtEngine};
 use crate::middleware::{
@@ -14,16 +18,21 @@ use crate::middleware::{
     RateLimiterMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware,
 };
 use crate::router::AppRouter;
+use crate::tls::{build_tls_bundle, ensure_crypto_provider};
+use bytes::Buf;
 use napi::bindgen_prelude::*;
 use napi::{sys, Env, JsBuffer, JsFunction, NapiRaw};
 use napi_derive::napi;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{oneshot, watch, Notify};
+use tokio_rustls::TlsAcceptor;
 
 const MAX_BATCH: usize = 512;
 const REQ_META_STRIDE: usize = 16;
@@ -39,8 +48,6 @@ struct SharedBuffers {
     req_bytes_len: usize,
     res_bytes_ptr: *mut u8,
     res_bytes_len: usize,
-    // Keep JS buffers pinned so V8 GC never frees them while server is running
-    refs: Vec<sys::napi_ref>,
 }
 
 // SAFETY: SharedBuffers pointers are ONLY read/written on the single Node.js main thread
@@ -56,8 +63,11 @@ struct QueueState {
 
 struct BridgeState {
     queue: Mutex<QueueState>,
-    tsfn: Mutex<Option<TsfnHandle>>,
-    buffers: Mutex<Option<SharedBuffers>>,
+    tsfn: AtomicPtr<c_void>,
+    buffers: OnceLock<SharedBuffers>,
+    buffer_refs: Mutex<Vec<sys::napi_ref>>,
+    /// Reusable JS-main-thread batch scratchpad (accessed ONLY inside `call_js_batch`).
+    local_batch: UnsafeCell<Vec<PendingRequest>>,
     async_pending: Mutex<HashMap<u32, oneshot::Sender<HttpResponse>>>,
     overflow_bodies: Mutex<HashMap<u32, Vec<u8>>>,
     rewake: Notify,
@@ -65,27 +75,27 @@ struct BridgeState {
     closed: AtomicBool,
 }
 
-struct TsfnHandle(sys::napi_threadsafe_function);
-unsafe impl Send for TsfnHandle {}
-unsafe impl Sync for TsfnHandle {}
+// SAFETY: `local_batch` and `buffer_refs` are exclusively accessed on the single JS main thread.
+unsafe impl Send for BridgeState {}
+unsafe impl Sync for BridgeState {}
 
 impl RequestDispatcher for BridgeState {
     fn enqueue(&self, req: PendingRequest) {
         if self.closed.load(Ordering::Relaxed) {
-            let _ = req.resp_tx.send(HttpResponse::simple(
+            let _ = req.resp_tx.send(HttpResponse::simple_slice(
                 503,
                 CT_JSON,
-                b"{\"error\":\"Server shutting down\"}".to_vec(),
+                b"{\"error\":\"Server shutting down\"}",
             ));
             return;
         }
         let should_wake = {
             let mut q = self.queue.lock();
             if q.closed {
-                let _ = req.resp_tx.send(HttpResponse::simple(
+                let _ = req.resp_tx.send(HttpResponse::simple_slice(
                     503,
                     CT_JSON,
-                    b"{\"error\":\"Server shutting down\"}".to_vec(),
+                    b"{\"error\":\"Server shutting down\"}",
                 ));
                 return;
             }
@@ -99,11 +109,60 @@ impl RequestDispatcher for BridgeState {
         };
 
         if should_wake {
-            let tsfn_guard = self.tsfn.lock();
-            if let Some(ref handle) = *tsfn_guard {
+            let raw_tsfn = self.tsfn.load(Ordering::Acquire) as sys::napi_threadsafe_function;
+            if !raw_tsfn.is_null() {
                 unsafe {
                     sys::napi_call_threadsafe_function(
-                        handle.0,
+                        raw_tsfn,
+                        ptr::null_mut(),
+                        sys::ThreadsafeFunctionCallMode::nonblocking,
+                    );
+                }
+            }
+        }
+    }
+
+    fn enqueue_many(&self, reqs: &mut Vec<PendingRequest>) {
+        if reqs.is_empty() {
+            return;
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            for req in reqs.drain(..) {
+                let _ = req.resp_tx.send(HttpResponse::simple_slice(
+                    503,
+                    CT_JSON,
+                    b"{\"error\":\"Server shutting down\"}",
+                ));
+            }
+            return;
+        }
+        let should_wake = {
+            let mut q = self.queue.lock();
+            if q.closed {
+                for req in reqs.drain(..) {
+                    let _ = req.resp_tx.send(HttpResponse::simple_slice(
+                        503,
+                        CT_JSON,
+                        b"{\"error\":\"Server shutting down\"}",
+                    ));
+                }
+                return;
+            }
+            q.items.append(reqs);
+            if !q.scheduled {
+                q.scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_wake {
+            let raw_tsfn = self.tsfn.load(Ordering::Acquire) as sys::napi_threadsafe_function;
+            if !raw_tsfn.is_null() {
+                unsafe {
+                    sys::napi_call_threadsafe_function(
+                        raw_tsfn,
                         ptr::null_mut(),
                         sys::ThreadsafeFunctionCallMode::nonblocking,
                     );
@@ -129,23 +188,18 @@ unsafe extern "C" fn call_js_batch(
         return;
     }
 
-    // Grab raw pointers from SharedBuffers (safe: exclusively accessed on Node.js main thread)
-    let (req_meta_ptr, res_meta_ptr, req_bytes_ptr, req_bytes_len, res_bytes_ptr, res_bytes_len) = {
-        let guard = state.buffers.lock();
-        match guard.as_ref() {
-            Some(b) => (
-                b.req_meta_ptr,
-                b.res_meta_ptr,
-                b.req_bytes_ptr,
-                b.req_bytes_len,
-                b.res_bytes_ptr,
-                b.res_bytes_len,
-            ),
-            None => return,
-        }
+    // Zero-mutex read of pinned SharedBuffers pointers (exclusively accessed on JS main thread)
+    let Some(b) = state.buffers.get() else {
+        return;
     };
+    let req_meta_ptr = b.req_meta_ptr;
+    let res_meta_ptr = b.res_meta_ptr;
+    let req_bytes_ptr = b.req_bytes_ptr;
+    let req_bytes_len = b.req_bytes_len;
+    let res_bytes_ptr = b.res_bytes_ptr;
+    let res_bytes_len = b.res_bytes_len;
 
-    let mut local_batch: Vec<PendingRequest> = Vec::with_capacity(64);
+    let local_batch = &mut *state.local_batch.get();
     let mut should_reschedule = false;
 
     for _round in 0..4 {
@@ -156,8 +210,12 @@ unsafe extern "C" fn call_js_batch(
                 q.scheduled = false;
                 break;
             }
-            let take_n = q.items.len().min(MAX_BATCH);
-            local_batch.extend(q.items.drain(..take_n));
+            if q.items.len() <= MAX_BATCH {
+                // O(1) pointer swap — zero element copies while holding queue lock!
+                std::mem::swap(&mut q.items, local_batch);
+            } else {
+                local_batch.extend(q.items.drain(..MAX_BATCH));
+            }
         }
 
         let batch_len = local_batch.len();
@@ -171,7 +229,6 @@ unsafe extern "C" fn call_js_batch(
 
         for (i, req) in local_batch.iter_mut().enumerate() {
             let req_id = state.next_req_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            // Avoid 0 as req_id
             let req_id = if req_id == 0 {
                 state.next_req_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
             } else {
@@ -186,7 +243,7 @@ unsafe extern "C" fn call_js_batch(
 
             // Pack path
             let (path_off, path_len) = if let Some(ref p) = req.path {
-                if byte_cursor + p.len() <= req_bytes_len {
+                if !p.is_empty() && byte_cursor + p.len() <= req_bytes_len {
                     let off = byte_cursor;
                     req_bytes[off..off + p.len()].copy_from_slice(p);
                     byte_cursor += p.len();
@@ -214,7 +271,7 @@ unsafe extern "C" fn call_js_batch(
 
             // Pack query
             let (query_off, query_len) = if let Some(ref q) = req.query {
-                if byte_cursor + q.len() <= req_bytes_len {
+                if !q.is_empty() && byte_cursor + q.len() <= req_bytes_len {
                     let off = byte_cursor;
                     req_bytes[off..off + q.len()].copy_from_slice(q);
                     byte_cursor += q.len();
@@ -228,7 +285,7 @@ unsafe extern "C" fn call_js_batch(
 
             // Pack headers
             let (hdr_off, hdr_len) = if let Some(ref h) = req.headers {
-                if byte_cursor + h.len() <= req_bytes_len {
+                if !h.is_empty() && byte_cursor + h.len() <= req_bytes_len {
                     let off = byte_cursor;
                     req_bytes[off..off + h.len()].copy_from_slice(h);
                     byte_cursor += h.len();
@@ -242,7 +299,9 @@ unsafe extern "C" fn call_js_batch(
 
             // Pack body (with overflow map fallback for huge payloads > remaining scratch space)
             let (body_off, body_len) = if let Some(b) = req.body.take() {
-                if byte_cursor + b.len() <= req_bytes_len {
+                if b.is_empty() {
+                    (0, 0)
+                } else if byte_cursor + b.len() <= req_bytes_len {
                     let off = byte_cursor;
                     req_bytes[off..off + b.len()].copy_from_slice(&b);
                     byte_cursor += b.len();
@@ -257,9 +316,9 @@ unsafe extern "C" fn call_js_batch(
                 (0, 0)
             };
 
-            // Pack verified JWT claims JSON (when native JWT auth middleware authenticated the request)
+            // Pack verified JWT claims JSON
             let (jwt_off, jwt_len) = if let Some(ref j) = req.jwt_payload {
-                if byte_cursor + j.len() <= req_bytes_len {
+                if !j.is_empty() && byte_cursor + j.len() <= req_bytes_len {
                     let off = byte_cursor;
                     req_bytes[off..off + j.len()].copy_from_slice(j);
                     byte_cursor += j.len();
@@ -325,10 +384,10 @@ unsafe extern "C" fn call_js_batch(
                 sys::napi_close_handle_scope(raw_env, scope);
             }
             for req in local_batch.drain(..) {
-                let _ = req.resp_tx.send(HttpResponse::simple(
+                let _ = req.resp_tx.send(HttpResponse::simple_slice(
                     500,
                     CT_JSON,
-                    b"{\"error\":\"Internal Server Error\"}".to_vec(),
+                    b"{\"error\":\"Internal Server Error\"}",
                 ));
             }
             continue;
@@ -338,13 +397,12 @@ unsafe extern "C" fn call_js_batch(
             sys::napi_close_handle_scope(raw_env, scope);
         }
 
-        // Deliver all synchronous responses immediately; park async ones in async_pending
+        // Deliver all synchronous responses immediately (inline zero-alloc for <= 256B!)
         let mut async_map_guard = None;
         for (i, req) in local_batch.drain(..).enumerate() {
             let rbase = i * RES_META_STRIDE;
             let status = res_meta[rbase];
             if status == 0 {
-                // Async response or overflow response: will be completed via respond_async(reqId, ...)
                 let map = async_map_guard.get_or_insert_with(|| state.async_pending.lock());
                 map.insert(req_ids[i], req.resp_tx);
             } else {
@@ -355,9 +413,9 @@ unsafe extern "C" fn call_js_batch(
                 let hdr_len = res_meta[rbase + 5] as usize;
 
                 let body = if body_len > 0 && body_off + body_len <= res_bytes_len {
-                    res_bytes[body_off..body_off + body_len].to_vec()
+                    SmallBytes::from_slice(&res_bytes[body_off..body_off + body_len])
                 } else {
-                    Vec::new()
+                    SmallBytes::Empty
                 };
 
                 let extra_headers = if hdr_len > 0 && hdr_off + hdr_len <= res_bytes_len {
@@ -376,8 +434,6 @@ unsafe extern "C" fn call_js_batch(
         }
     }
 
-    // If more requests remain after 4 rounds, yield back to runtime event loop and
-    // trigger TSFN from a background Tokio thread (avoids re-entrant TSFN calls on Deno).
     {
         let mut q = state.queue.lock();
         if q.items.is_empty() || q.closed {
@@ -407,6 +463,26 @@ unsafe extern "C" fn tsfn_finalize(
 pub struct ListenInfo {
     pub host: String,
     pub port: u32,
+    pub tls: bool,
+    pub http2: bool,
+    pub http3: bool,
+    pub cert_pem: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ProtocolConfig {
+    #[serde(default)]
+    tls: bool,
+    cert: Option<String>,
+    key: Option<String>,
+    #[serde(default)]
+    self_signed: bool,
+    #[serde(default)]
+    hostnames: Vec<String>,
+    http2: Option<bool>,
+    #[serde(default)]
+    http3: bool,
+    alt_svc_max_age: Option<u32>,
 }
 
 #[napi]
@@ -665,7 +741,42 @@ impl NativeServer {
         res_bytes: JsBuffer,
         batch_callback: JsFunction,
         reuse_port: Option<bool>,
+        protocol_config_json: Option<String>,
     ) -> Result<ListenInfo> {
+        let proto_cfg: ProtocolConfig = match protocol_config_json.as_deref() {
+            Some(raw) if !raw.is_empty() => {
+                serde_json::from_str(raw).map_err(|e| Error::from_reason(format!("Invalid protocol config: {e}")))?
+            }
+            _ => ProtocolConfig::default(),
+        };
+
+        let enable_tls = proto_cfg.tls || proto_cfg.self_signed || proto_cfg.cert.is_some();
+        let enable_http3 = proto_cfg.http3;
+        if enable_http3 && !enable_tls {
+            return Err(Error::from_reason(
+                "HTTP/3 (QUIC) requires TLS. Configure `tls: { cert, key }` or `tls: { selfSigned: true }`.",
+            ));
+        }
+        // When TLS is enabled, default http2 to true unless explicitly disabled;
+        // without TLS, http2 (h2c) defaults to false unless explicitly enabled.
+        let enable_http2 = proto_cfg.http2.unwrap_or(enable_tls);
+
+        let tls_bundle = if enable_tls {
+            Some(
+                build_tls_bundle(
+                    proto_cfg.cert.as_deref(),
+                    proto_cfg.key.as_deref(),
+                    proto_cfg.self_signed,
+                    &proto_cfg.hostnames,
+                    enable_http2,
+                    enable_http3,
+                )
+                .map_err(Error::from_reason)?,
+            )
+        } else {
+            None
+        };
+
         let router = self
             .router
             .take()
@@ -712,8 +823,10 @@ impl NativeServer {
             req_bytes_len: rb_len,
             res_bytes_ptr: resb_ptr,
             res_bytes_len: resb_len,
-            refs,
         };
+
+        let buffers_cell = OnceLock::new();
+        let _ = buffers_cell.set(shared_bufs);
 
         let bridge = Arc::new(BridgeState {
             queue: Mutex::new(QueueState {
@@ -721,8 +834,10 @@ impl NativeServer {
                 scheduled: false,
                 closed: false,
             }),
-            tsfn: Mutex::new(None),
-            buffers: Mutex::new(Some(shared_bufs)),
+            tsfn: AtomicPtr::new(ptr::null_mut()),
+            buffers: buffers_cell,
+            buffer_refs: Mutex::new(refs),
+            local_batch: UnsafeCell::new(Vec::with_capacity(128)),
             async_pending: Mutex::new(HashMap::new()),
             overflow_bodies: Mutex::new(HashMap::new()),
             rewake: Notify::new(),
@@ -766,12 +881,29 @@ impl NativeServer {
             return Err(Error::from_reason("Failed to create threadsafe function"));
         }
 
-        *bridge.tsfn.lock() = Some(TsfnHandle(raw_tsfn));
+        bridge.tsfn.store(raw_tsfn as *mut c_void, Ordering::Release);
 
         // Bind TCP listener synchronously so port errors surface immediately and port 0 returns actual port
         let use_reuse_port = reuse_port.unwrap_or(false);
         let (std_listener, local_addr) =
             bind_listener(&host, port as u16, use_reuse_port).map_err(Error::from_reason)?;
+
+        // Bind UDP socket on the exact same port when HTTP/3 (QUIC) is enabled
+        let udp_socket_opt = if enable_http3 {
+            Some(bind_udp_socket(local_addr, use_reuse_port).map_err(Error::from_reason)?)
+        } else {
+            None
+        };
+
+        let alt_svc_val: Option<Arc<str>> = if enable_http3 {
+            let max_age = proto_cfg.alt_svc_max_age.unwrap_or(86400);
+            Some(Arc::from(format!("h3=\":{}\"; ma={max_age}", local_addr.port())))
+        } else {
+            None
+        };
+        let alt_svc_h1_line = alt_svc_val
+            .as_ref()
+            .map(|v| format!("alt-svc: {v}\r\n").into_bytes());
 
         let workers = worker_threads
             .map(|w| w as usize)
@@ -788,9 +920,11 @@ impl NativeServer {
         let router_arc = Arc::new(router);
         let middlewares_arc = Arc::new(middlewares);
         let bridge_arc = Arc::clone(&bridge);
+        let date_cache = DateCache::new();
         let config = Arc::new(ServerConfig {
             max_body_bytes: self.max_body_bytes,
             keep_alive_timeout_ms: self.keep_alive_timeout_ms,
+            alt_svc_header: alt_svc_h1_line,
         });
 
         let rewake_bridge = Arc::clone(&bridge);
@@ -802,11 +936,12 @@ impl NativeServer {
                         if rewake_bridge.closed.load(Ordering::Acquire) {
                             break;
                         }
-                        let tsfn_guard = rewake_bridge.tsfn.lock();
-                        if let Some(ref handle) = *tsfn_guard {
+                        let raw_tsfn = rewake_bridge.tsfn.load(Ordering::Acquire)
+                            as sys::napi_threadsafe_function;
+                        if !raw_tsfn.is_null() {
                             unsafe {
                                 sys::napi_call_threadsafe_function(
-                                    handle.0,
+                                    raw_tsfn,
                                     ptr::null_mut(),
                                     sys::ThreadsafeFunctionCallMode::nonblocking,
                                 );
@@ -822,24 +957,58 @@ impl NativeServer {
             }
         });
 
+        let (tls_acceptor, quic_config, cert_pem) = match tls_bundle {
+            Some(bundle) => (
+                Some(TlsAcceptor::from(bundle.tcp_config)),
+                bundle.quic_config,
+                bundle.cert_pem,
+            ),
+            None => (None, None, None),
+        };
+
+        let enable_h2c = !enable_tls && enable_http2;
+        let tcp_date_cache = Arc::clone(&date_cache);
+        let tcp_router = Arc::clone(&router_arc);
+        let tcp_middlewares = Arc::clone(&middlewares_arc);
+        let tcp_bridge = Arc::clone(&bridge_arc);
+        let tcp_config = Arc::clone(&config);
+        let tcp_shutdown = shutdown_rx.clone();
         runtime.spawn(async move {
             let tokio_listener = match tokio::net::TcpListener::from_std(std_listener) {
                 Ok(l) => l,
                 Err(_) => return,
             };
-            let date_cache = DateCache::new();
-            DateCache::spawn_updater(Arc::clone(&date_cache), shutdown_rx.clone());
-            run_accept_loop(
+            DateCache::spawn_updater(Arc::clone(&tcp_date_cache), tcp_shutdown.clone());
+            run_tcp_server(
                 tokio_listener,
-                router_arc,
-                middlewares_arc,
-                bridge_arc,
-                date_cache,
-                config,
-                shutdown_rx,
+                tcp_router,
+                tcp_middlewares,
+                tcp_bridge,
+                tcp_date_cache,
+                tcp_config,
+                tls_acceptor,
+                enable_h2c,
+                alt_svc_val,
+                tcp_shutdown,
             )
             .await;
         });
+
+        if let (Some(udp_sock), Some(qcfg)) = (udp_socket_opt, quic_config) {
+            runtime.spawn(async move {
+                run_h3_server(
+                    udp_sock,
+                    qcfg,
+                    router_arc,
+                    middlewares_arc,
+                    bridge_arc,
+                    date_cache,
+                    config,
+                    shutdown_rx,
+                )
+                .await;
+            });
+        }
 
         self.bridge = Some(bridge);
         self.shutdown_tx = Some(shutdown_tx);
@@ -848,6 +1017,10 @@ impl NativeServer {
         Ok(ListenInfo {
             host: local_addr.ip().to_string(),
             port: local_addr.port() as u32,
+            tls: enable_tls,
+            http2: enable_http2,
+            http3: enable_http3,
+            cert_pem,
         })
     }
 
@@ -868,8 +1041,8 @@ impl NativeServer {
             return;
         };
         let body_bytes = match body {
-            Either::A(s) => s.into_bytes(),
-            Either::B(b) => b.to_vec(),
+            Either::A(s) => SmallBytes::from_vec(s.into_bytes()),
+            Either::B(b) => SmallBytes::from_slice(b.as_ref()),
         };
         let hdr_bytes = extra_headers.map(|s| s.into_bytes()).unwrap_or_default();
         let _ = tx.send(HttpResponse {
@@ -902,18 +1075,21 @@ impl NativeServer {
             bridge.async_pending.lock().clear();
             bridge.overflow_bodies.lock().clear();
 
-            if let Some(handle) = bridge.tsfn.lock().take() {
+            let raw_tsfn = bridge.tsfn.swap(ptr::null_mut(), Ordering::AcqRel)
+                as sys::napi_threadsafe_function;
+            if !raw_tsfn.is_null() {
                 unsafe {
                     sys::napi_release_threadsafe_function(
-                        handle.0,
+                        raw_tsfn,
                         sys::ThreadsafeFunctionReleaseMode::abort,
                     );
                 }
             }
 
-            if let Some(bufs) = bridge.buffers.lock().take() {
+            let refs: Vec<sys::napi_ref> = std::mem::take(&mut *bridge.buffer_refs.lock());
+            if !refs.is_empty() {
                 let raw_env = env.raw();
-                for r in bufs.refs {
+                for r in refs {
                     unsafe {
                         sys::napi_delete_reference(raw_env, r);
                     }
@@ -924,4 +1100,164 @@ impl NativeServer {
             rt.shutdown_timeout(std::time::Duration::from_millis(500));
         }
     }
+}
+
+#[napi(object)]
+pub struct H3ResponseObj {
+    pub status: u32,
+    pub headers: Vec<Vec<String>>,
+    pub body: Buffer,
+}
+
+/// Performs a real HTTP/3 (QUIC over UDP) request using `quinn` + `h3`.
+/// Pass `ca_pem` to trust a custom/self-signed root CA certificate (e.g. `server.certPem`).
+#[napi]
+pub async fn h3_request(
+    url: String,
+    method: Option<String>,
+    headers_json: Option<String>,
+    body: Option<Buffer>,
+    ca_pem: Option<String>,
+) -> Result<H3ResponseObj> {
+    ensure_crypto_provider();
+
+    let uri: ::http::Uri = url
+        .parse()
+        .map_err(|e| Error::from_reason(format!("Invalid HTTP/3 URL `{url}`: {e}")))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| Error::from_reason("HTTP/3 URL missing host"))?
+        .to_string();
+    let port = uri.port_u16().unwrap_or(443);
+
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(pem) = ca_pem {
+        let mut reader = std::io::BufReader::new(pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::from_reason(format!("Invalid CA PEM: {e}")))?;
+        for c in certs {
+            roots
+                .add(c)
+                .map_err(|e| Error::from_reason(format!("Failed to add CA cert: {e}")))?;
+        }
+    }
+
+    let mut tls_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+        .map_err(|e| Error::from_reason(format!("Failed to build QUIC client config: {e}")))?;
+    let client_cfg = quinn::ClientConfig::new(Arc::new(quic_client_cfg));
+
+    let addr_str = format!("{host}:{port}");
+    let remote_addr: std::net::SocketAddr = tokio::net::lookup_host(&addr_str)
+        .await
+        .map_err(|e| Error::from_reason(format!("Failed to resolve {addr_str}: {e}")))?
+        .next()
+        .ok_or_else(|| Error::from_reason(format!("No addresses resolved for {addr_str}")))?;
+
+    let bind_addr: std::net::SocketAddr = if remote_addr.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+
+    let mut endpoint = quinn::Endpoint::client(bind_addr)
+        .map_err(|e| Error::from_reason(format!("Failed to create QUIC client endpoint: {e}")))?;
+    endpoint.set_default_client_config(client_cfg);
+
+    let conn = endpoint
+        .connect(remote_addr, &host)
+        .map_err(|e| Error::from_reason(format!("QUIC connect error: {e}")))?
+        .await
+        .map_err(|e| Error::from_reason(format!("QUIC handshake failed: {e}")))?;
+
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .map_err(|e| Error::from_reason(format!("HTTP/3 client init failed: {e}")))?;
+
+    let driver_handle = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let method_parsed: ::http::Method = method
+        .as_deref()
+        .unwrap_or("GET")
+        .parse()
+        .map_err(|e| Error::from_reason(format!("Invalid HTTP method: {e}")))?;
+
+    let mut req_builder = ::http::Request::builder().method(method_parsed).uri(uri);
+    if let Some(raw_hdrs) = headers_json {
+        let pairs: Vec<(String, String)> = serde_json::from_str(&raw_hdrs)
+            .map_err(|e| Error::from_reason(format!("Invalid headers JSON: {e}")))?;
+        for (k, v) in pairs {
+            req_builder = req_builder.header(k.as_str(), v.as_str());
+        }
+    }
+    let req = req_builder
+        .body(())
+        .map_err(|e| Error::from_reason(format!("Failed to build HTTP/3 request: {e}")))?;
+
+    let mut stream = send_req
+        .send_request(req)
+        .await
+        .map_err(|e| Error::from_reason(format!("HTTP/3 send_request failed: {e}")))?;
+
+    if let Some(b) = body {
+        let slice = b.as_ref();
+        if !slice.is_empty() {
+            stream
+                .send_data(bytes::Bytes::copy_from_slice(slice))
+                .await
+                .map_err(|e| Error::from_reason(format!("HTTP/3 send_data failed: {e}")))?;
+        }
+    }
+    stream
+        .finish()
+        .await
+        .map_err(|e| Error::from_reason(format!("HTTP/3 finish failed: {e}")))?;
+
+    let resp = stream
+        .recv_response()
+        .await
+        .map_err(|e| Error::from_reason(format!("HTTP/3 recv_response failed: {e}")))?;
+
+    let status = resp.status().as_u16() as u32;
+    let headers: Vec<Vec<String>> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            vec![
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            ]
+        })
+        .collect();
+
+    let mut resp_body = Vec::new();
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .map_err(|e| Error::from_reason(format!("HTTP/3 recv_data failed: {e}")))?
+    {
+        while chunk.has_remaining() {
+            let s = chunk.chunk();
+            resp_body.extend_from_slice(s);
+            let n = s.len();
+            chunk.advance(n);
+        }
+    }
+
+    drop(send_req);
+    endpoint.close(0u32.into(), b"done");
+    let _ = driver_handle.await;
+
+    Ok(H3ResponseObj {
+        status,
+        headers,
+        body: Buffer::from(resp_body),
+    })
 }

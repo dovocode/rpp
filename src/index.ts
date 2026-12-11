@@ -1,4 +1,4 @@
-export { createServer, rpp, Rpp, type RppFactory } from './server/app.js';
+export { createServer, fetchHttp3, rpp, Rpp, type RppFactory } from './server/app.js';
 export {
   getClusterWorkerInfo,
   isClusterWorker,
@@ -54,7 +54,10 @@ export {
   type ErrorHandler,
   type ExtractPathParams,
   type HandlerReturn,
+  type Http3RequestOptions,
+  type Http3Response,
   type HttpMethod,
+  type HttpProtocol,
   type JwtMiddlewareOptions,
   type ListenAddress,
   type ListenOptions,
@@ -66,6 +69,7 @@ export {
   type RouteSchemas,
   type SecurityHeadersOptions,
   type ServerOptions,
+  type TlsOptions,
   type TypedResponse,
 } from './server/types.js';
 export {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createClient, createJwt, parseToml, rpp, s } from '../dist/index.js';
+import { createClient, createJwt, fetchHttp3, parseToml, rpp, s } from '../dist/index.js';
 
 const runtime =
   typeof globalThis.Deno !== 'undefined'
@@ -106,7 +106,21 @@ try {
   const opt = await client.get('/archive/:year/:month?', { params: { year: '2026' } });
   assert.deepEqual(opt.data, { year: '2026', month: 'all' });
 
-  console.log(`PASS [${runtime}]: all 8 runtime checks succeeded`);
+  // 9. TLS + HTTP/2 + HTTP/3 (QUIC over UDP)
+  const h3App = rpp({ tls: { selfSigned: true }, http2: true, http3: true })
+    .get('/ping', () => 'pong')
+    .get('/orgs/:orgId/repos/:repoId', ({ params }) => params);
+  const h3Addr = await h3App.listen(0);
+  try {
+    assert.deepEqual(h3Addr.protocols, ['http/1.1', 'h2', 'h3']);
+    const h3Res = await fetchHttp3(`${h3Addr.url}/orgs/acme/repos/rpp`, { ca: h3Addr.certPem });
+    assert.equal(h3Res.status, 200);
+    assert.deepEqual(h3Res.json(), { orgId: 'acme', repoId: 'rpp' });
+  } finally {
+    await h3App.close();
+  }
+
+  console.log(`PASS [${runtime}]: all 9 runtime checks succeeded`);
 } finally {
   await app.close();
 }
