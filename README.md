@@ -156,15 +156,27 @@ await app.listen(3000);
 
 Measured on Linux x86_64 (16 cores), Node `v24.24.0`, using a multi-threaded Rust HTTP/1.1 keep-alive load generator (`bench/loadgen`, 64 connections, 800ms warmup + 3000ms measurement, 0 errors, verified response parity).
 
-### Multi-Runtime Support (Node.js, Bun, Deno)
+### Multi-Runtime Head-to-Head: Bun & Deno (`pnpm run bench:bun-deno`)
 
-`@dovocode/rpp` runs natively across Node.js, Bun, and Deno (64 keep-alive connections, 0 errors):
+64 keep-alive connections, 0 errors, response parity verified on every route:
 
-| Runtime | `GET /ping` | `POST /users` (validated JSON) |
-|---|---:|---:|
-| **Bun 1.4.5** | **530,525 req/s** (p50 118µs) | **464,635 req/s** (p50 133µs) |
-| **Deno 2.9.9** | **502,517 req/s** (p50 120µs) | **389,723 req/s** (p50 160µs) |
-| **Node v24.24** | **475,454 req/s** (p50 128µs) | **429,141 req/s** (p50 146µs) |
+#### Bun 1.4.5
+
+| Scenario | `@dovocode/rpp` (Bun) | `Bun.serve({ routes })` | Hono v4 (`rpp/schema`) | Hono v4 (Zod) |
+|---|---:|---:|---:|---:|
+| `GET /ping` | **531,968 req/s** (p50 117µs) | 156,492 req/s (**3.4x**) | 135,930 req/s (**3.9x**) | 142,949 req/s (**3.7x**) |
+| `GET /users/:id?include=posts` | **497,955 req/s** (p50 125µs) | 135,887 req/s (**3.7x**) | 125,861 req/s (**4.0x**) | 123,431 req/s (**4.0x**) |
+| `POST /users` (valid JSON) | **446,767 req/s** (p50 138µs) | 112,186 req/s (**4.0x**) | 100,106 req/s (**4.5x**) | 78,998 req/s (**5.7x**) |
+| `POST /users` (invalid → 400) | **466,896 req/s** (p50 135µs) | 91,318 req/s (**5.1x**) | 86,334 req/s (**5.4x**) | 67,056 req/s (**7.0x**) |
+
+#### Deno 2.9.9
+
+| Scenario | `@dovocode/rpp` (Deno) | Raw `Deno.serve` | Hono v4 (`rpp/schema`) | Hono v4 (Zod) |
+|---|---:|---:|---:|---:|
+| `GET /ping` | **506,992 req/s** (p50 118µs) | 132,763 req/s (**3.8x**) | 159,077 req/s (**3.2x**) | 153,229 req/s (**3.3x**) |
+| `GET /users/:id?include=posts` | **466,438 req/s** (p50 134µs) | 135,569 req/s (**3.4x**) | 136,810 req/s (**3.4x**) | 133,012 req/s (**3.5x**) |
+| `POST /users` (valid JSON) | **398,796 req/s** (p50 158µs) | 114,372 req/s (**3.5x**) | 94,808 req/s (**4.2x**) | 92,445 req/s (**4.3x**) |
+| `POST /users` (invalid → 400) | **488,678 req/s** (p50 129µs) | 84,026 req/s (**5.8x**) | 73,386 req/s (**6.7x**) | 43,654 req/s (**11.2x**) |
 
 ### Standalone HTTP Server Throughput (`pnpm run bench:http`)
 
@@ -222,7 +234,8 @@ pnpm test              # Unit, type, and real HTTP integration tests
 pnpm run bench:schema    # Run schema validation & stringify benchmarks
 pnpm run bench:jwt       # Run JWT sign/verify microbenchmarks
 cargo build --manifest-path bench/loadgen/Cargo.toml --release
-pnpm run bench:http      # Run standalone HTTP server benchmarks
+pnpm run bench:http      # Run standalone Node HTTP server benchmarks
 pnpm run bench:http-full # Run middleware stack, JWT, cookies, gzip, TOML & concurrency benchmarks
+pnpm run bench:bun-deno  # Run head-to-head Bun & Deno router benchmarks
 pnpm run bench:nestjs    # Run NestJS v12 HTTP adapter benchmarks
 ```

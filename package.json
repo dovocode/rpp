@@ -71,6 +71,7 @@
     "bench:jwt": "node --import tsx bench/jwt.bench.ts",
     "bench:http": "node --import tsx bench/http.bench.ts",
     "bench:http-full": "node --import tsx bench/http-full.bench.ts",
+    "bench:bun-deno": "node --import tsx bench/bun-deno.bench.ts",
     "bench:nestjs": "node --import tsx bench/nestjs.bench.ts"
   },
   "dependencies": {
