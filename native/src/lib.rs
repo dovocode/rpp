@@ -198,39 +198,16 @@ unsafe extern "C" fn call_js_batch(
                 (0, 0)
             };
 
-            // Pack params
-            let param_count = req.params.len() as u32;
-            let (params_off, params_len) = if param_count == 1 {
-                let p = req.params[0].as_bytes();
-                if byte_cursor + p.len() <= req_bytes_len {
-                    let off = byte_cursor;
-                    req_bytes[off..off + p.len()].copy_from_slice(p);
-                    byte_cursor += p.len();
-                    (off as u32, p.len() as u32)
-                } else {
-                    (0, 0)
-                }
-            } else if param_count > 1 {
-                let start = byte_cursor;
-                let mut ok = true;
-                for p in &req.params {
-                    let b = p.as_bytes();
-                    if byte_cursor + 4 + b.len() > req_bytes_len {
-                        ok = false;
-                        break;
-                    }
-                    let len_bytes = (b.len() as u32).to_le_bytes();
-                    req_bytes[byte_cursor..byte_cursor + 4].copy_from_slice(&len_bytes);
-                    byte_cursor += 4;
-                    req_bytes[byte_cursor..byte_cursor + b.len()].copy_from_slice(b);
-                    byte_cursor += b.len();
-                }
-                if ok {
-                    (start as u32, (byte_cursor - start) as u32)
-                } else {
-                    byte_cursor = start;
-                    (0, 0)
-                }
+            // Pack params (already pre-packed in wire format with zero per-param heap allocations!)
+            let param_count = req.params.count();
+            let param_bytes = req.params.as_bytes();
+            let (params_off, params_len) = if !param_bytes.is_empty()
+                && byte_cursor + param_bytes.len() <= req_bytes_len
+            {
+                let off = byte_cursor;
+                req_bytes[off..off + param_bytes.len()].copy_from_slice(param_bytes);
+                byte_cursor += param_bytes.len();
+                (off as u32, param_bytes.len() as u32)
             } else {
                 (0, 0)
             };

@@ -3,7 +3,7 @@ use crate::middleware::{
     ENC_NONE,
 };
 use crate::router::{
-    method_to_index, AppRouter, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_PATH,
+    method_to_index, AppRouter, PackedParams, FLAG_NEEDS_BODY, FLAG_NEEDS_HEADERS, FLAG_NEEDS_PATH,
     FLAG_NEEDS_QUERY, METHOD_HEAD, METHOD_OPTIONS, NOT_FOUND_ROUTE_ID,
 };
 use bytes::{Buf, BytesMut};
@@ -86,7 +86,7 @@ pub struct PendingRequest {
     pub in_ct: u8,
     pub body_validated: bool,
     pub path: Option<Vec<u8>>,
-    pub params: Vec<String>,
+    pub params: PackedParams,
     pub query: Option<Vec<u8>>,
     pub headers: Option<Vec<u8>>,
     pub body: Option<Vec<u8>>,
@@ -705,7 +705,7 @@ async fn handle_connection<D: RequestDispatcher>(
                         None => (
                             NOT_FOUND_ROUTE_ID,
                             FLAG_NEEDS_PATH | FLAG_NEEDS_QUERY | FLAG_NEEDS_HEADERS,
-                            Vec::new(),
+                            PackedParams::Empty,
                             None,
                         ),
                     };

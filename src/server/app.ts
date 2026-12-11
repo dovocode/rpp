@@ -98,7 +98,11 @@ interface InternalRoute {
   rawBody: boolean;
   expectsBinaryBody: boolean;
   paramNames: string[];
+  hasOptionalParams: boolean;
   makeSingleParam: ((v: string) => Record<string, string>) | null;
+  makePackedParams:
+    | ((buf: FastBuffer, off: number, readUtf8: (start: number, end: number) => string) => Record<string, string | undefined>)
+    | null;
   zeroArgHandler: boolean;
   hasSchemas: boolean;
   hasNativeBodyValidator: boolean;
@@ -128,20 +132,141 @@ function compileValidator(schema: StandardSchemaV1 | undefined): CompiledValidat
   };
 }
 
-function extractParamNamesFromPattern(pattern: string): string[] {
-  const names: string[] = [];
-  for (const seg of pattern.split('/')) {
-    if (!seg) continue;
-    if (seg.startsWith(':')) {
-      names.push(seg.slice(1));
-    } else if (seg.startsWith('*')) {
-      names.push(seg.length > 1 ? seg.slice(1) : 'wildcard');
-    } else if (seg.startsWith('{') && seg.endsWith('}') && seg.length > 2) {
-      const inner = seg.slice(1, -1);
-      names.push(inner.startsWith('*') ? inner.slice(1) : inner);
+function findMatchingBrace(s: string): number {
+  let depth = 0;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
     }
   }
-  return names;
+  return -1;
+}
+
+interface ParsedRouteParams {
+  paramNames: string[];
+  hasOptionalParams: boolean;
+  optionalFlags: boolean[];
+}
+
+function parseRouteParams(pattern: string): ParsedRouteParams {
+  const paramNames: string[] = [];
+  const optionalFlags: boolean[] = [];
+  let hasOptionalParams = false;
+  let anonWildIdx = 0;
+
+  for (const seg of pattern.split('/')) {
+    if (!seg) continue;
+
+    if (seg.startsWith('*') || (seg.startsWith('{*') && seg.endsWith('}'))) {
+      const inner = seg.startsWith('{*') ? seg.slice(2, -1) : seg.slice(1);
+      const optional = inner.endsWith('?');
+      const base = optional ? inner.slice(0, -1) : inner;
+      let name: string;
+      if (base.length === 0) {
+        name = anonWildIdx === 0 ? '*' : `*${anonWildIdx}`;
+        anonWildIdx++;
+      } else {
+        name = base;
+      }
+      paramNames.push(name);
+      optionalFlags.push(optional);
+      if (optional) hasOptionalParams = true;
+      continue;
+    }
+
+    const colonPos = seg.indexOf(':');
+    if (colonPos !== -1) {
+      const afterColon = seg.slice(colonPos + 1);
+      let nameEnd = 0;
+      while (nameEnd < afterColon.length) {
+        const code = afterColon.charCodeAt(nameEnd);
+        const isIdent =
+          (code >= 48 && code <= 57) ||
+          (code >= 65 && code <= 90) ||
+          (code >= 97 && code <= 122) ||
+          code === 95;
+        if (!isIdent) break;
+        nameEnd++;
+      }
+      if (nameEnd > 0) {
+        const name = afterColon.slice(0, nameEnd);
+        let rest = afterColon.slice(nameEnd);
+        if (rest.startsWith('{')) {
+          const close = findMatchingBrace(rest);
+          if (close !== -1) {
+            rest = rest.slice(close + 1);
+          }
+        }
+        const optional = rest.startsWith('?');
+        paramNames.push(name);
+        optionalFlags.push(optional);
+        if (optional) hasOptionalParams = true;
+      }
+      continue;
+    }
+
+    if (seg.startsWith('{') && seg.endsWith('}') && seg.length > 2) {
+      const inner = seg.slice(1, -1);
+      const optional = inner.endsWith('?');
+      const name = optional ? inner.slice(0, -1) : inner;
+      paramNames.push(name);
+      optionalFlags.push(optional);
+      if (optional) hasOptionalParams = true;
+    }
+  }
+
+  return { paramNames, hasOptionalParams, optionalFlags };
+}
+
+function formatPropKey(name: string): string {
+  return name === '__proto__' ? '["__proto__"]' : JSON.stringify(name);
+}
+
+function compilePackedParamsFactory(
+  paramNames: string[],
+  optionalFlags: boolean[],
+): (
+  buf: FastBuffer,
+  off: number,
+  readUtf8: (start: number, end: number) => string,
+) => Record<string, string | undefined> {
+  const lines: string[] = [];
+  const props: string[] = [];
+  for (let i = 0; i < paramNames.length; i++) {
+    const isLast = i + 1 === paramNames.length;
+    lines.push(
+      `const l${i} = (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0; off += 4;`,
+    );
+    if (optionalFlags[i]) {
+      lines.push(
+        `let v${i}; if (l${i} !== 4294967295) { v${i} = readUtf8(off, off + l${i});${isLast ? '' : ` off += l${i};`} }`,
+      );
+    } else {
+      lines.push(
+        `const v${i} = readUtf8(off, off + l${i});${isLast ? '' : ` off += l${i};`}`,
+      );
+    }
+    props.push(`${formatPropKey(paramNames[i]!)}: v${i}`);
+  }
+  lines.push(`return { ${props.join(', ')} };`);
+  return new Function('buf', 'off', 'readUtf8', lines.join('\n')) as (
+    buf: FastBuffer,
+    off: number,
+    readUtf8: (start: number, end: number) => string,
+  ) => Record<string, string | undefined>;
 }
 
 function detectHandlerFlags(
@@ -779,14 +904,19 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
   ): void {
     const id = this.routes.length;
     const fullPattern = this.prefix ? `${this.prefix}${pattern}` : pattern;
-    const paramNames = extractParamNamesFromPattern(fullPattern);
+    const { paramNames, hasOptionalParams, optionalFlags } = parseRouteParams(fullPattern);
 
     const makeSingleParam =
-      paramNames.length === 1
+      paramNames.length === 1 && !hasOptionalParams
         ? (new Function(
             'v',
-            `return { ${paramNames[0] === '__proto__' ? '["__proto__"]' : JSON.stringify(paramNames[0]!)}: v };`,
+            `return { ${formatPropKey(paramNames[0]!)}: v };`,
           ) as (v: string) => Record<string, string>)
+        : null;
+
+    const makePackedParams =
+      paramNames.length > 1 || (paramNames.length === 1 && hasOptionalParams)
+        ? compilePackedParamsFactory(paramNames, optionalFlags)
         : null;
 
     if (clonedFrom) {
@@ -795,7 +925,9 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
         id,
         pattern: fullPattern,
         paramNames,
+        hasOptionalParams,
         makeSingleParam,
+        makePackedParams,
       });
       return;
     }
@@ -838,7 +970,9 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
       rawBody: schemas?.rawBody === true,
       expectsBinaryBody,
       paramNames,
+      hasOptionalParams,
       makeSingleParam,
+      makePackedParams,
       zeroArgHandler: handler.length === 0,
       hasSchemas: Boolean(
         paramsValidator || queryValidator || headersValidator || bodyValidator,
@@ -1367,26 +1501,17 @@ export class Rpp<TRoutes extends Record<string, RouteDefRecord> = {}> {
         const path =
           pathLen > 0 ? readReqUtf8(pathOff, pathOff + pathLen) : route.pattern;
 
-        // Extract params
+        // Extract params (JIT fixed-shape monomorphic object factories for 1..N params)
         const paramCount = reqMeta[base + 13]!;
         let params: any = EMPTY_OBJ;
-        if (paramCount === 1) {
+        if (paramCount > 0) {
           const pOff = reqMeta[base + 5]!;
-          const pLen = reqMeta[base + 6]!;
-          const rawVal = readReqUtf8(pOff, pOff + pLen);
-          params = route.makeSingleParam
-            ? route.makeSingleParam(rawVal)
-            : { [route.paramNames[0]!]: rawVal };
-        } else if (paramCount > 1) {
-          let cursor = reqMeta[base + 5]!;
-          const obj: Record<string, string> = {};
-          for (let p = 0; p < paramCount; p++) {
-            const len = reqBytesBuf.readUInt32LE(cursor);
-            cursor += 4;
-            obj[route.paramNames[p]!] = readReqUtf8(cursor, cursor + len);
-            cursor += len;
+          if (route.makeSingleParam !== null) {
+            const pLen = reqMeta[base + 6]!;
+            params = route.makeSingleParam(readReqUtf8(pOff, pOff + pLen));
+          } else if (route.makePackedParams !== null) {
+            params = route.makePackedParams(reqBytesBuf, pOff, readReqUtf8);
           }
-          params = obj;
         }
 
         // Extract query

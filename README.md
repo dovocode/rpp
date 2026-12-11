@@ -4,11 +4,11 @@ Type-safe HTTP server for Node.js, Bun, and Deno powered by a Rust native HTTP/1
 
 ## Features
 
-- **Rust native HTTP/1.1 engine (`native/`)**: Multi-threaded Tokio I/O, zero-copy `httparse` parsing, `matchit` radix-tree + static route lookup, cached RFC 7231 `Date` headers, keep-alive, chunked transfer encoding, and HTTP/1.1 pipelining.
-- **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are packed into pinned shared memory buffers and dispatched into V8 in a single N-API call per batch, with synchronous fast-path responses and full async `Promise` support.
+- **Rust native HTTP/1.1 engine (`native/`)**: Multi-threaded Tokio I/O, zero-copy `httparse` parsing, dual `matchit` radix-tree + zero-alloc constrained router with 96-byte inline stack-packed parameters, cached RFC 7231 `Date` headers, keep-alive, chunked transfer encoding, and HTTP/1.1 pipelining.
+- **Batched shared-memory N-API bridge**: Requests arriving concurrently on Tokio I/O threads are packed into pinned shared memory buffers and dispatched into V8 in a single N-API call per batch, with synchronous fast-path responses, JIT fixed-shape param factories, and full async `Promise` support.
 - **Standard Schema v1 (`@standard-schema/spec`)**: Pass `rpp/schema`, Zod, Valibot, ArkType, or any Standard Schema v1 validator (sync or async) for `params`, `query`, `headers`, `body`, and `response`.
 - **Benchmaxxed schema library (`rpp/schema`)**: Zod-like immutable API (`s.object`, `s.string`, `s.number`, `s.enum`, `s.array`, `s.tuple`, `s.record`, `s.union`, `s.discriminatedUnion`, `s.coerce.*`, `.optional()`, `.nullable()`, `.default()`, `.transform()`, `.refine()`) that JIT-compiles validators, error collectors, and fast JSON serializers (`stringify`) AND exports a declarative IR for native Rust body pre-validation.
-- **End-to-end TypeScript inference**: Automatic path parameter extraction (`/users/:id/posts/:postId`), schema-inferred handler contexts, compile-time response type checking, and a typed RPC client (`createClient<typeof app>`).
+- **End-to-end TypeScript inference**: Automatic path parameter extraction for multi-param, optional, regex-constrained, affix, and wildcard routes (`/orgs/:orgId/repos/:repoId`, `/archive/:year/:month?`, `/users/:id{[0-9]+}`, `/files/:name.json`, `/docs/*slug?`, `/assets/*`), schema-inferred handler contexts, compile-time response type checking, and a typed RPC client (`createClient<typeof app>`).
 
 ## Quick Start
 
@@ -52,6 +52,35 @@ app.post('/users', { body: CreateUser, response: User, status: 201 }, ({ body })
   id: 1,
   ...body,
 }));
+```
+
+### Dynamic & Wildcard Routes
+
+All dynamic, optional, regex-constrained, prefix/suffix, and wildcard route patterns are matched in Rust with zero heap allocations on the hot path and unpacked into JIT-compiled monomorphic objects in JS. Specificity is enforced independent of registration order (`static` > `regex/affix` > `:param` > `*wildcard`), and every pattern is inferred at compile time in both handlers and `createClient`:
+
+```ts
+const app = rpp()
+  .get('/users/me', () => ({ kind: 'static' }))
+  .get('/users/:id{[0-9]+}', ({ params }) => ({ id: params.id }))           // { id: string }
+  .get('/users/:username', ({ params }) => ({ username: params.username })) // { username: string }
+  .get('/orgs/:orgId/repos/:repoId/issues/:issueId', ({ params }) => params)
+  .get('/archive/:year/:month?', ({ params }) => ({
+    year: params.year,                                                      // string
+    month: params.month ?? 'all',                                           // string | undefined
+  }))
+  .get('/files/:name.json', ({ params }) => ({ name: params.name }))        // { name: string }
+  .get('/files/*filepath', ({ params }) => ({ path: params.filepath }))     // { filepath: string }
+  .get('/docs/*slug?', ({ params }) => ({ slug: params.slug ?? 'index' }))  // { slug?: string }
+  .get('/assets/*', ({ params }) => ({ asset: params['*'] }))               // { '*': string }
+  .get('/api/*/files/*', ({ params }) => ({
+    bucket: params['*'],                                                    // string
+    file: params['*1'],                                                     // string
+  }));
+
+const client = createClient<typeof app>(url);
+await client.get('/archive/:year/:month?', { params: { year: '2026' } });   // month is optional
+await client.get('/docs/*slug?');                                           // options omitted when all params optional
+await client.get('/assets/*', { params: { '*': 'img/logo.png' } });
 ```
 
 ### TOML, JSON, FormData, Binary & Headers
@@ -192,6 +221,22 @@ Compared against the fastest native (`uWebSockets.js`, `HyperExpress v7`) and pu
 | Raw `Deno.serve` (manual + `rpp/schema`) | 132,763 req/s (3.8x slower) | 135,569 req/s (3.4x slower) | 114,372 req/s (3.5x slower) | 84,026 req/s (5.8x slower) |
 | `Hono v4` (Zod) | 153,229 req/s (3.3x slower) | 133,012 req/s (3.5x slower) | 92,445 req/s (4.3x slower) | 43,654 req/s (11.2x slower) |
 
+### Dynamic & Wildcard Routing (`pnpm run bench:routing`)
+
+Multi-param, wildcard catch-all, inline regex-constrained, and optional-param routes (64 keep-alive conns, 0 errors, verified JSON response parity):
+
+| Framework / Runtime | `GET /orgs/:orgId/repos/:repoId/issues/:issueId` | `GET /files/*filepath` | `GET /users/:id{[0-9]+}` | `GET /archive/:year/:month?` |
+|---|---:|---:|---:|---:|
+| **`@dovocode/rpp` (Node v24)** | **491,230 req/s** (p50 126µs) | **379,404 req/s** (p50 142µs) | **472,028 req/s** (p50 131µs) | **445,515 req/s** (p50 134µs) |
+| `Fastify v5` (Node v24) | 78,355 req/s (6.3x slower) | 89,790 req/s (4.2x slower) | 90,028 req/s (5.2x slower) | 94,218 req/s (4.7x slower) |
+| `Hono v4` (Node v24) | 84,976 req/s (5.8x slower) | 85,975 req/s (4.4x slower) | 77,257 req/s (6.1x slower) | 85,750 req/s (5.2x slower) |
+| `Express v5` (Node v24) | 68,481 req/s (7.2x slower) | 61,660 req/s (6.2x slower) | 67,421 req/s (7.0x slower) | 67,890 req/s (6.6x slower) |
+| **`@dovocode/rpp` (Bun 1.4.5)** | **497,661 req/s** (p50 125µs) | **498,753 req/s** (p50 124µs) | **499,098 req/s** (p50 124µs) | **482,134 req/s** (p50 127µs) |
+| `Bun.serve({ routes })` (Bun 1.4.5) | 144,330 req/s (3.4x slower) | 141,006 req/s (3.5x slower) | 146,559 req/s (3.4x slower) | 144,916 req/s (3.3x slower) |
+| `Hono v4` (Bun 1.4.5) | 111,922 req/s (4.4x slower) | 116,905 req/s (4.3x slower) | 112,928 req/s (4.4x slower) | 119,696 req/s (4.0x slower) |
+| **`@dovocode/rpp` (Deno 2.9.9)** | **482,045 req/s** (p50 129µs) | **509,087 req/s** (p50 122µs) | **474,687 req/s** (p50 130µs) | **509,186 req/s** (p50 121µs) |
+| `Hono v4` (Deno 2.9.9) | 123,726 req/s (3.9x slower) | 126,103 req/s (4.0x slower) | 123,178 req/s (3.9x slower) | 133,168 req/s (3.8x slower) |
+
 ### NestJS v12 HTTP Adapter Throughput (`pnpm run bench:nestjs`)
 
 Identical NestJS v12 controller and `schemaPipe` across all four adapters:
@@ -250,6 +295,7 @@ pnpm run bench:jwt       # Run JWT sign/verify microbenchmarks
 cargo build --manifest-path bench/loadgen/Cargo.toml --release
 pnpm run bench:http      # Run standalone Node HTTP server benchmarks
 pnpm run bench:http-full # Run middleware stack, JWT, cookies, gzip, TOML & concurrency benchmarks
+pnpm run bench:routing   # Run dynamic & wildcard routing benchmarks (Node, Bun, Deno)
 pnpm run bench:bun-deno  # Run head-to-head Bun & Deno router benchmarks
 pnpm run bench:nestjs    # Run NestJS v12 HTTP adapter benchmarks
 ```

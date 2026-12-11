@@ -68,20 +68,96 @@ export const METHOD_NAMES: readonly HttpMethod[] = [
   'OPTIONS',
 ] as const;
 
-type ExtractParamNames<Path extends string> =
-  Path extends `${string}:${infer Param}/${infer Rest}`
-    ? Param | ExtractParamNames<`/${Rest}`>
-    : Path extends `${string}:${infer Param}`
-      ? Param
-      : Path extends `${string}*${infer Wild}`
-        ? Wild extends ''
-          ? 'wildcard'
-          : Wild
-        : never;
+type IdentChar =
+  | 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm'
+  | 'n' | 'o' | 'p' | 'q' | 'r' | 's' | 't' | 'u' | 'v' | 'w' | 'x' | 'y' | 'z'
+  | 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'L' | 'M'
+  | 'N' | 'O' | 'P' | 'Q' | 'R' | 'S' | 'T' | 'U' | 'V' | 'W' | 'X' | 'Y' | 'Z'
+  | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+  | '_';
 
-export type ExtractPathParams<Path extends string> = [ExtractParamNames<Path>] extends [never]
-  ? Record<string, never>
-  : Prettify<{ [K in ExtractParamNames<Path>]: string }>;
+type TakeIdent<S extends string, Acc extends string = ''> = S extends `${infer C}${infer Rest}`
+  ? C extends IdentChar
+    ? TakeIdent<Rest, `${Acc}${C}`>
+    : [Acc, S]
+  : [Acc, ''];
+
+type IsOptionalParamRest<Rest extends string> = Rest extends `?${string}`
+  ? true
+  : Rest extends `{${string}}?${infer After}`
+    ? After extends `${string}}${string}`
+      ? false
+      : true
+    : false;
+
+type AnonWildKey<Idx extends readonly unknown[]> = Idx['length'] extends 0
+  ? '*'
+  : `*${Idx['length']}`;
+
+type SplitPathSegments<Path extends string> = Path extends `/${infer Rest}`
+  ? SplitPathSegments<Rest>
+  : Path extends `${infer Seg}/${infer Rest}`
+    ? Seg extends ''
+      ? SplitPathSegments<Rest>
+      : [Seg, ...SplitPathSegments<Rest>]
+    : Path extends ''
+      ? []
+      : [Path];
+
+type ParseWildcardInner<
+  Inner extends string,
+  AnonIdx extends readonly unknown[],
+> = Inner extends `${infer Base}?`
+  ? Base extends ''
+    ? [never, AnonWildKey<AnonIdx>, [...AnonIdx, unknown]]
+    : [never, Base, AnonIdx]
+  : Inner extends ''
+    ? [AnonWildKey<AnonIdx>, never, [...AnonIdx, unknown]]
+    : [Inner, never, AnonIdx];
+
+type ParseSingleSegment<
+  Seg extends string,
+  AnonIdx extends readonly unknown[],
+> = Seg extends `{*${infer Inner}}`
+  ? ParseWildcardInner<Inner, AnonIdx>
+  : Seg extends `*${infer Inner}`
+    ? ParseWildcardInner<Inner, AnonIdx>
+    : Seg extends `${string}:${infer AfterColon}`
+      ? TakeIdent<AfterColon> extends [infer Name extends string, infer Rest extends string]
+        ? Name extends ''
+          ? [never, never, AnonIdx]
+          : IsOptionalParamRest<Rest> extends true
+            ? [never, Name, AnonIdx]
+            : [Name, never, AnonIdx]
+        : [never, never, AnonIdx]
+      : Seg extends `{${infer Inner}}`
+        ? Inner extends ''
+          ? [never, never, AnonIdx]
+          : Inner extends `${infer Name}?`
+            ? [never, Name, AnonIdx]
+            : [Inner, never, AnonIdx]
+        : [never, never, AnonIdx];
+
+type ExtractFromSegments<
+  Segs extends readonly string[],
+  Req extends string = never,
+  Opt extends string = never,
+  AnonIdx extends readonly unknown[] = [],
+> = Segs extends readonly [infer Head extends string, ...infer Tail extends readonly string[]]
+  ? ParseSingleSegment<Head, AnonIdx> extends [
+      infer R extends string,
+      infer O extends string,
+      infer NextIdx extends readonly unknown[],
+    ]
+    ? ExtractFromSegments<Tail, Req | R, Opt | O, NextIdx>
+    : ExtractFromSegments<Tail, Req, Opt, AnonIdx>
+  : [Req | Opt] extends [never]
+    ? Record<string, never>
+    : Prettify<{ [K in Req]: string } & { [K in Opt]?: string | undefined }>;
+
+export type ExtractPathParams<Path extends string> = string extends Path
+  ? Record<string, string | undefined>
+  : ExtractFromSegments<SplitPathSegments<Path>>;
 
 export interface RouteSchemas<
   TParams extends StandardSchemaV1 | undefined = StandardSchemaV1 | undefined,

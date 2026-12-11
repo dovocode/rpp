@@ -21,9 +21,12 @@ const app = rpp()
   .cors({ origin: '*' })
   .helmet()
   .requestId()
-  .jwt({ secret, exclude: ['/ping', '/users*', '/toml', '/binary', '/cookies'] })
+  .jwt({ secret, exclude: ['/ping', '/users*', '/toml', '/binary', '/cookies', '/orgs*', '/files*', '/archive*'] })
   .get('/ping', () => 'pong')
   .get('/users/:id', ({ params, query }) => ({ id: params.id, include: query.include }))
+  .get('/orgs/:orgId/repos/:repoId/issues/:issueId', ({ params }) => params)
+  .get('/files/*filepath', ({ params }) => ({ filepath: params.filepath }))
+  .get('/archive/:year/:month?', ({ params }) => ({ year: params.year, month: params.month ?? 'all' }))
   .post('/users', { body: UserSchema, status: 201 }, ({ body }) => ({ id: 1, ...body }))
   .post('/toml', { body: s.object({ title: s.string(), port: s.int() }) }, (c) =>
     c.toml({ ok: true, title: c.body.title, port: c.body.port }),
@@ -93,7 +96,17 @@ try {
   assert.equal(me.status, 200);
   assert.deepEqual(await me.json(), { sub: 'u_1', role: 'admin' });
 
-  console.log(`PASS [${runtime}]: all 7 runtime checks succeeded`);
+  // 8. Multi-param, wildcard, and optional routes
+  const multi = await client.get('/orgs/:orgId/repos/:repoId/issues/:issueId', {
+    params: { orgId: 'acme', repoId: 'rpp', issueId: '7' },
+  });
+  assert.deepEqual(multi.data, { orgId: 'acme', repoId: 'rpp', issueId: '7' });
+  const wild = await client.get('/files/*filepath', { params: { filepath: 'a/b/c.txt' } });
+  assert.deepEqual(wild.data, { filepath: 'a/b/c.txt' });
+  const opt = await client.get('/archive/:year/:month?', { params: { year: '2026' } });
+  assert.deepEqual(opt.data, { year: '2026', month: 'all' });
+
+  console.log(`PASS [${runtime}]: all 8 runtime checks succeeded`);
 } finally {
   await app.close();
 }

@@ -38,17 +38,27 @@ type HasParams<T> = [keyof T] extends [never]
     ? false
     : true;
 
+type HasRequiredParams<T> = HasParams<T> extends false
+  ? false
+  : {} extends T
+    ? false
+    : true;
+
 export type BodyFormat = 'json' | 'toml' | 'form' | 'multipart' | 'binary';
 
 type RequestOptionsFor<Def extends RouteDefRecord> =
-  (HasParams<Def['params']> extends false ? { params?: never } : { params: Def['params'] }) &
+  (HasParams<Def['params']> extends false
+    ? { params?: never }
+    : HasRequiredParams<Def['params']> extends true
+      ? { params: Def['params'] }
+      : { params?: Def['params'] }) &
     (Def['body'] extends never ? { body?: never } : { body: Def['body'] | FormData }) & {
       query?: Def['query'];
       headers?: Record<string, string>;
       format?: BodyFormat;
     };
 
-type NeedsArg<Def extends RouteDefRecord> = HasParams<Def['params']> extends true
+type NeedsArg<Def extends RouteDefRecord> = HasRequiredParams<Def['params']> extends true
   ? true
   : Def['body'] extends never
     ? false
@@ -84,6 +94,125 @@ export interface TypedClient<TRoutes extends Record<string, RouteDefRecord>> {
   delete: MethodCall<TRoutes, 'DELETE'>;
 }
 
+function findMatchingBrace(s: string): number {
+  let depth = 0;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function encodeWildcardPath(val: string): string {
+  return val
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .map((part) => encodeURIComponent(part))
+    .join('/');
+}
+
+function interpolatePath(pattern: string, params?: Record<string, unknown>): string {
+  if (pattern === '/' || pattern === '') return '/';
+  const rawSegs = pattern.split('/').filter(Boolean);
+  const out: string[] = [];
+  let anonWildIdx = 0;
+
+  for (let idx = 0; idx < rawSegs.length; idx++) {
+    const seg = rawSegs[idx]!;
+    const isLast = idx + 1 === rawSegs.length;
+
+    if (seg.startsWith('*') || (seg.startsWith('{*') && seg.endsWith('}'))) {
+      const inner = seg.startsWith('{*') ? seg.slice(2, -1) : seg.slice(1);
+      const optional = inner.endsWith('?');
+      const base = optional ? inner.slice(0, -1) : inner;
+      let key: string;
+      if (base.length === 0) {
+        key = anonWildIdx === 0 ? '*' : `*${anonWildIdx}`;
+        anonWildIdx++;
+      } else {
+        key = base;
+      }
+      const val = params?.[key];
+      if (val === undefined) {
+        if (optional) continue;
+        continue;
+      }
+      const str = String(val);
+      if (str.length === 0 && optional) continue;
+      out.push(isLast ? encodeWildcardPath(str) : encodeURIComponent(str));
+      continue;
+    }
+
+    const colonPos = seg.indexOf(':');
+    if (colonPos !== -1) {
+      const prefix = seg.slice(0, colonPos);
+      const afterColon = seg.slice(colonPos + 1);
+      let nameEnd = 0;
+      while (nameEnd < afterColon.length) {
+        const code = afterColon.charCodeAt(nameEnd);
+        const isIdent =
+          (code >= 48 && code <= 57) ||
+          (code >= 65 && code <= 90) ||
+          (code >= 97 && code <= 122) ||
+          code === 95;
+        if (!isIdent) break;
+        nameEnd++;
+      }
+      if (nameEnd > 0) {
+        const name = afterColon.slice(0, nameEnd);
+        let rest = afterColon.slice(nameEnd);
+        if (rest.startsWith('{')) {
+          const close = findMatchingBrace(rest);
+          if (close !== -1) rest = rest.slice(close + 1);
+        }
+        let optional = false;
+        if (rest.startsWith('?')) {
+          optional = true;
+          rest = rest.slice(1);
+        }
+        const suffix = rest;
+        const val = params?.[name];
+        if (val === undefined) {
+          if (optional) continue;
+        } else {
+          out.push(`${prefix}${encodeURIComponent(String(val))}${suffix}`);
+          continue;
+        }
+      }
+    }
+
+    if (seg.startsWith('{') && seg.endsWith('}') && seg.length > 2) {
+      const inner = seg.slice(1, -1);
+      const optional = inner.endsWith('?');
+      const name = optional ? inner.slice(0, -1) : inner;
+      const val = params?.[name];
+      if (val === undefined) {
+        if (optional) continue;
+      } else {
+        out.push(encodeURIComponent(String(val)));
+        continue;
+      }
+    }
+
+    out.push(seg);
+  }
+
+  return out.length === 0 ? '/' : `/${out.join('/')}`;
+}
+
 export function createClient<App extends Rpp<any>>(
   baseUrl: string,
 ): TypedClient<RoutesOf<App>> {
@@ -92,13 +221,7 @@ export function createClient<App extends Rpp<any>>(
   const request = async (route: string, options?: any): Promise<ClientResponse<any>> => {
     const spaceIdx = route.indexOf(' ');
     const method = route.slice(0, spaceIdx);
-    let path = route.slice(spaceIdx + 1);
-
-    if (options?.params) {
-      for (const [k, v] of Object.entries(options.params)) {
-        path = path.replace(`:${k}`, encodeURIComponent(String(v)));
-      }
-    }
+    let path = interpolatePath(route.slice(spaceIdx + 1), options?.params);
 
     if (options?.query) {
       const qs = new URLSearchParams();
